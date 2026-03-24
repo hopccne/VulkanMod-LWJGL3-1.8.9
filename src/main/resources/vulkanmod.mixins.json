@@ -1,0 +1,35 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "net.vulkanmod.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": [
+  ],
+  "client": [
+    "render.BufferBuilderMixin",
+    "render.MinecraftClientMixin",
+    "render.VertexFormatMixin",
+    "render.TessellatorMixin",
+    "render.FramebufferMixin",
+    "render.GlStateManagerMixin",
+    "render.VertexBufferMixin",
+    "render.TextRendererMixin",
+    "render.GameOptionsMixin",
+    "render.ModelPartMixin",
+    "render.WorldRendererMixin",
+    "render.EntityRenderDispatcherMixin",
+    "render.GameRendererMixin",
+    "perf.EntityTickMixin",
+    "perf.MobAiThrottleMixin",
+    "perf.CollisionOptMixin",
+    "perf.ItemEntityMergeMixin",
+    "perf.ItemEntityRendererMixin",
+    "perf.NoHitDelayMixin",
+    "perf.ShadowLodMixin",
+    "perf.SprintFixMixin",
+    "network.ClientConnectionMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

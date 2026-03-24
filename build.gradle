@@ -1,0 +1,170 @@
+plugins {
+    id 'fabric-loom' version "1.0-SNAPSHOT" // To use chocoloom, change the version to a commit hash
+    id 'com.github.johnrengelman.shadow' version '7.1.2'
+    id 'maven-publish'
+    id "org.jetbrains.kotlin.jvm" version "1.6.10"
+}
+
+sourceCompatibility = JavaVersion.VERSION_11
+targetCompatibility = JavaVersion.VERSION_11
+
+archivesBaseName = project.archives_base_name
+version = project.mod_version
+group = project.maven_group
+
+repositories {
+    maven {
+        name = "legacy-fabric"
+        url = "https://maven.legacyfabric.net"
+    }
+    maven { url "https://jitpack.io" }
+    mavenCentral()
+}
+
+loom {
+    setIntermediaryUrl('https://maven.legacyfabric.net/net/fabricmc/intermediary/%1$s/intermediary-%1$s-v2.jar')
+    // Only needed for versions not available from vanilla launcher by default.
+    // customMinecraftManifest.set("https://meta.legacyfabric.net/v2/manifest/${minecraft_version}")
+
+    // Required by 1.7.x
+    // runs {
+    // 	client {
+    // 		programArgs "--userProperties", "{}"
+    // 	}
+    // }
+}
+
+import org.gradle.internal.os.OperatingSystem
+
+project.ext.lwjglVersion = "3.3.1"
+switch (OperatingSystem.current()) {
+    case OperatingSystem.LINUX:
+        project.ext.lwjglNatives = "natives-linux"
+        break
+    case OperatingSystem.WINDOWS:
+        project.ext.lwjglNatives = "natives-windows"
+        break
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings "net.legacyfabric:yarn:${project.yarn_mappings}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+    implementation("org.jetbrains.kotlin:kotlin-stdlib")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib-common")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk7")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8") // dekotlinify soon :sob:
+
+    implementation("org.javassist:javassist:3.29.2-GA")
+    implementation platform("org.lwjgl:lwjgl-bom:$lwjglVersion")
+
+    implementation "org.lwjgl:lwjgl"
+    implementation "org.lwjgl:lwjgl-glfw"
+    implementation "org.lwjgl:lwjgl-openal"
+    implementation "org.lwjgl:lwjgl-opengl"
+    runtimeOnly "org.lwjgl:lwjgl::$lwjglNatives"
+    runtimeOnly "org.lwjgl:lwjgl-glfw::$lwjglNatives"
+    runtimeOnly "org.lwjgl:lwjgl-openal::$lwjglNatives"
+    runtimeOnly "org.lwjgl:lwjgl-opengl::$lwjglNatives"
+    
+    // Vulkan dependencies
+    include(implementation("org.lwjgl:lwjgl-vulkan:$lwjglVersion"))
+    include(implementation("org.lwjgl:lwjgl-vma:$lwjglVersion"))
+    include(implementation("org.joml:joml:1.10.4"))
+    include(implementation("org.lwjgl:lwjgl-shaderc:$lwjglVersion"))
+    
+    // Vulkan doesn't need natives on Linux (it's in the driver)
+    // But include for Windows/Mac if they exist
+    // include(runtimeOnly("org.lwjgl:lwjgl-vulkan:$lwjglVersion:$lwjglNatives"))
+    include(runtimeOnly("org.lwjgl:lwjgl-vma:$lwjglVersion:$lwjglNatives"))
+    include(runtimeOnly("org.lwjgl:lwjgl-shaderc:$lwjglVersion:$lwjglNatives"))
+}
+
+configurations.all {
+    exclude group: "org.lwjgl.lwjgl"
+}
+
+processResources {
+    inputs.property "version", project.version
+
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+// ensure that the encoding is set to UTF-8, no matter what the system default is
+// this fixes some edge cases with special characters not displaying correctly
+// see http://yodaconditions.net/blog/fix-for-java-file-encoding-problems-with-gradle.html
+tasks.withType(JavaCompile).configureEach {
+    it.options.encoding = "UTF-8"
+    if (JavaVersion.current().isJava9Compatible()) it.options.release = 11
+}
+compileKotlin {
+    kotlinOptions {
+        jvmTarget = "11"
+    }
+}
+
+java {
+    // Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
+    // if it is present.
+    // If you remove this line, sources will not be generated.
+    withSourcesJar()
+}
+
+jar {
+    from("LICENSE") {
+        rename { "${it}_${project.archivesBaseName}" }
+    }
+}
+
+shadowJar {
+    minimize {
+        exclude(dependency("org.lwjgl:lwjgl:$lwjglVersion"))
+        exclude(dependency("org.lwjgl:lwjgl-glfw:$lwjglVersion"))
+        exclude(dependency("org.lwjgl:lwjgl-openal:$lwjglVersion"))
+        exclude(dependency("org.lwjgl:lwjgl-opengl:$lwjglVersion"))
+        exclude(dependency("org.lwjgl:lwjgl-vulkan:$lwjglVersion"))
+        exclude(dependency("org.lwjgl:lwjgl-vma:$lwjglVersion"))
+        exclude(dependency("org.lwjgl:lwjgl-shaderc:$lwjglVersion"))
+        exclude(dependency("org.joml:joml:1.10.4"))
+    }
+    dependencies {
+        include(dependency("org.jetbrains.kotlin:kotlin-stdlib"))
+        include(dependency("org.jetbrains.kotlin:kotlin-stdlib-common"))
+        include(dependency("org.jetbrains.kotlin:kotlin-stdlib-jdk7"))
+        include(dependency("org.jetbrains.kotlin:kotlin-stdlib-jdk8"))
+        include(dependency("org.javassist:javassist:3.29.2-GA"))
+
+        include(dependency("org.lwjgl:lwjgl:$lwjglVersion"))
+        include(dependency("org.lwjgl:lwjgl-glfw:$lwjglVersion"))
+        include(dependency("org.lwjgl:lwjgl-openal:$lwjglVersion"))
+        include(dependency("org.lwjgl:lwjgl-opengl:$lwjglVersion"))
+        include(dependency("org.lwjgl:lwjgl-vulkan:$lwjglVersion"))
+        include(dependency("org.lwjgl:lwjgl-vma:$lwjglVersion"))
+        include(dependency("org.lwjgl:lwjgl-shaderc:$lwjglVersion"))
+        include(dependency("org.joml:joml:1.10.4"))
+    }
+}
+
+task remapShadowJar(type: net.fabricmc.loom.task.RemapJarTask, dependsOn: shadowJar) {
+    input = shadowJar.archiveFile
+    archiveFileName = "${archivesBaseName}-${project.version}-all-remapped.jar"
+    addNestedDependencies = false
+}
+
+// configure the maven publication
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+        }
+    }
+
+    // select the repositories you want to publish to
+    repositories {
+        // uncomment to publish to the local maven
+        mavenLocal()
+    }
+}
