@@ -60,6 +60,8 @@ public abstract class Buffer {
 
     public long getUsedBytes() { return usedBytes; }
 
+    public int getSize() { return bufferSize; }
+
     public long getId() {return id; }
 
     protected void setBufferSize(int size) { this.bufferSize = size; }

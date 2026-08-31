@@ -93,16 +93,23 @@ public class GLTextureCache {
             return;
         }
 
-        lightmapFrameCounter++;
-
-        // If we already have a lightmap cached and it's not time to re-read, reuse it
-        if (lastLightmapImage != null && (lightmapFrameCounter % LIGHTMAP_SYNC_INTERVAL) != 0) {
-            VTextureSelector.setLightTexture(lastLightmapImage);
-            lightmapSyncedThisFrame = true;
-            return;
+        // Fast path: TextureUploadMixin pushes the lightmap pixels into the cache every time
+        // MC uploads them, so the image is already current and no GL call is needed. This also
+        // means the lightmap is now exact rather than up to LIGHTMAP_SYNC_INTERVAL frames stale.
+        int trackedId = VRenderSystem.getLightmapTextureId();
+        if (trackedId > 0) {
+            VulkanImage cached = cache.get(trackedId);
+            if (cached != null) {
+                lastLightmapGlId = trackedId;
+                lastLightmapImage = cached;
+                lightmapSyncedThisFrame = true;
+                VTextureSelector.setLightTexture(cached);
+                return;
+            }
         }
 
-        // Switch to texture unit 1, read lightmap, switch back
+        // Slow path: the lightmap has not come through the upload hook yet (first frames).
+        // Read it back once so something sensible is bound, then let the hook take over.
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         int lightmapId = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
 
@@ -131,24 +138,111 @@ public class GLTextureCache {
 
         try {
             GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, lightmapPixelBuf);
-
-            if (lightmapId == lastLightmapGlId && lastLightmapImage != null) {
-                lightmapPixelBuf.position(0);
-                lastLightmapImage.uploadSubTextureAsync(0, width, height, 0, 0, 4, 0, 0, width, lightmapPixelBuf);
-            } else {
-                lightmapPixelBuf.position(0);
-                VulkanImage lightmap = new VulkanImage(width, height, 4, false, false, lightmapPixelBuf);
-                lastLightmapGlId = lightmapId;
-                lastLightmapImage = lightmap;
-                Initializer.LOGGER.info("[GLTextureCache] Cached lightmap texture {} ({}x{})", lightmapId, width, height);
-            }
-            VTextureSelector.setLightTexture(lastLightmapImage);
+            lightmapPixelBuf.position(0);
+            VulkanImage lightmap = new VulkanImage(width, height, 4, false, false, lightmapPixelBuf);
+            cache.put(lightmapId, lightmap);
+            lastLightmapGlId = lightmapId;
+            lastLightmapImage = lightmap;
+            VTextureSelector.setLightTexture(lightmap);
             lightmapSyncedThisFrame = true;
         } catch (Exception e) {
             Initializer.LOGGER.error("[GLTextureCache] Failed to sync lightmap texture", e);
             VTextureSelector.setLightTexture(VTextureSelector.getWhiteTexture());
         }
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
+    }
+
+    // Scratch buffer for ARGB int[] -> RGBA byte conversion. Reused; the lightmap is tiny
+    // (16x16) but map textures and skins come through the same path.
+    private static ByteBuffer pixelConvBuf;
+    private static int pixelConvBufSize;
+
+    /**
+     * Pushes an animated sprite frame into the Vulkan copy of an atlas.
+     *
+     * <p>Minecraft uploads animation frames through TextureUtil's mipmap path, not the flat
+     * int[] path, so none of them were reaching Vulkan: the atlas was read back once with
+     * glGetTexImage and then never refreshed. Lava, water, fire and portals were frozen.
+     */
+    public static void uploadSubRegion(int glId, int[] pixels, int width, int height,
+                                       int xOffset, int yOffset) {
+        if (glId <= 0 || pixels == null || width <= 0 || height <= 0) return;
+
+        VulkanImage image = cache.get(glId);
+        if (image == null) return; // atlas not mirrored to Vulkan (yet); nothing to refresh
+
+        if (xOffset < 0 || yOffset < 0
+                || xOffset + width > image.getWidth() || yOffset + height > image.getHeight()) {
+            return;
+        }
+
+        int count = width * height;
+        if (pixels.length < count) return;
+
+        ByteBuffer dst = convertPixels(pixels, count);
+        try {
+            image.uploadSubTextureAsync(0, width, height, xOffset, yOffset, 4, 0, 0, width, dst);
+        } catch (Exception e) {
+            Initializer.LOGGER.error("[GLTextureCache] Failed to upload animation frame for {}", glId, e);
+        }
+    }
+
+    private static ByteBuffer convertPixels(int[] pixels, int count) {
+        int needed = count * 4;
+        if (pixelConvBuf == null || pixelConvBufSize < needed) {
+            if (pixelConvBuf != null) MemoryUtil.memFree(pixelConvBuf);
+            pixelConvBuf = MemoryUtil.memAlloc(needed);
+            pixelConvBufSize = needed;
+        }
+
+        ByteBuffer dst = pixelConvBuf;
+        dst.clear();
+        for (int i = 0; i < count; i++) {
+            int p = pixels[i];
+            dst.put((byte) (p >> 16));  // R
+            dst.put((byte) (p >> 8));   // G
+            dst.put((byte) p);          // B
+            dst.put((byte) (p >>> 24)); // A
+        }
+        dst.position(0);
+        dst.limit(needed);
+        return dst;
+    }
+
+    /**
+     * Publishes an int[] (0xAARRGGBB) texture upload into the Vulkan cache.
+     * Called from TextureUploadMixin, i.e. at the moment MC hands the pixels to GL.
+     */
+    public static void uploadFromPixels(int glId, int[] pixels, int width, int height) {
+        if (glId <= 0 || pixels == null || width <= 0 || height <= 0) return;
+        int count = width * height;
+        if (pixels.length < count) return;
+
+        ByteBuffer dst = convertPixels(pixels, count);
+
+        try {
+            VulkanImage existing = cache.get(glId);
+            if (existing != null && existing.getWidth() == width && existing.getHeight() == height) {
+                // Same dimensions: reuse the image and just push new texels.
+                existing.uploadSubTextureAsync(0, width, height, 0, 0, 4, 0, 0, width, dst);
+            } else {
+                VulkanImage image = new VulkanImage(width, height, 4, false, false, dst);
+                cache.put(glId, image);
+                emptyTextures.remove(glId);
+                if (lastSyncedGlId == glId) {
+                    lastSyncedImage = image;
+                }
+                if (lastLightmapGlId == glId) {
+                    lastLightmapImage = image;
+                }
+                if (existing != null) {
+                    // The image view changed, so any descriptor set pointing at it is stale.
+                    net.vulkanmod.vulkan.Pipeline.requestDescriptorInvalidation();
+                }
+            }
+        } catch (Exception e) {
+            Initializer.LOGGER.error("[GLTextureCache] Failed to upload pixels for texture {}", glId, e);
+        }
     }
 
     private static void readAndCacheTexture(int glTextureId) {
@@ -257,6 +351,7 @@ public class GLTextureCache {
             lastSyncedGlId = -1;
             lastSyncedImage = null;
         }
+        if (removed != null) net.vulkanmod.vulkan.Pipeline.requestDescriptorInvalidation();
     }
 
     public static void invalidateAll() {
@@ -265,5 +360,6 @@ public class GLTextureCache {
         emptyTextures.clear();
         lastSyncedGlId = -1;
         lastSyncedImage = null;
+        net.vulkanmod.vulkan.Pipeline.requestDescriptorInvalidation();
     }
 }

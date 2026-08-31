@@ -16,6 +16,7 @@ import net.vulkanmod.vulkan.shader.PushConstant;
 import net.vulkanmod.vulkan.shader.UBO;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.texture.VulkanImage;
+import net.vulkanmod.vulkan.util.LongLongMap;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
@@ -57,6 +58,10 @@ public class Pipeline {
     private static final long pipelineCache = createPipelineCache();
     private static final int imagesSize = getSwapChainImages().size();
 
+    // Every live pipeline, so descriptor sets can be invalidated globally when the
+    // resources they point at (UBO buffers, texture image views) are replaced.
+    private static final List<Pipeline> ALL_PIPELINES = new ArrayList<>();
+
     private String path;
     private long descriptorSetLayout;
     private long pipelineLayout;
@@ -72,12 +77,30 @@ public class Pipeline {
 
     private Consumer<Integer> resetDescriptorPoolFun = defaultResetDPFun();
 
-    // Per-frame descriptor set cache keyed by texture identity (for dynamic UBO offsets)
-    @SuppressWarnings("unchecked")
-    private final Map<Long, Long>[] frameDSCache = new HashMap[imagesSize];
+    // Descriptor set cache keyed by (UBO buffer id, bound texture image views).
+    //
+    // These sets are written once and never mutated: the UBO bindings are DYNAMIC and get
+    // their offset at vkCmdBindDescriptorSets time, and the sampler bindings point at image
+    // views that live as long as the texture. So a set stays valid across frames, and it is
+    // legal for several in-flight frames to bind the same one. The cache is therefore
+    // persistent -- it is only dropped when a UBO buffer or a texture is actually replaced.
+    private final LongLongMap[] frameDSCache = new LongLongMap[imagesSize];
     {
-        for (int i = 0; i < imagesSize; i++) frameDSCache[i] = new HashMap<>();
+        for (int i = 0; i < imagesSize; i++) frameDSCache[i] = new LongLongMap();
     }
+
+    /**
+     * When set, the pipeline carries a second, instance-rate vertex binding holding the chunk
+     * translation. An indirect multi-draw cannot change a push constant between its commands,
+     * so this is how each command in a batched terrain pass gets its own offset -- addressed
+     * through firstInstance.
+     */
+    private boolean instancedChunkOffset = false;
+
+    public boolean hasInstancedChunkOffset() { return instancedChunkOffset; }
+
+    /** Byte stride of the instance-rate chunk offset binding (vec3, padded to 16). */
+    public static final int CHUNK_OFFSET_STRIDE = 16;
 
     private long vertShaderModule = 0;
     private long fragShaderModule = 0;
@@ -90,6 +113,8 @@ public class Pipeline {
         graphicsPipelines.computeIfAbsent(new PipelineState(DEFAULT_BLEND_STATE, DEFAULT_DEPTH_STATE, DEFAULT_LOGICOP_STATE, DEFAULT_COLORMASK),
                 (pipelineState) -> createGraphicsPipeline(vertexFormat, pipelineState));
         createDescriptorPool(descriptorCount);
+
+        ALL_PIPELINES.add(this);
     }
 
     private long createGraphicsPipeline(VertexFormat vertexFormat, PipelineState state) {
@@ -124,8 +149,8 @@ public class Pipeline {
             // ===> VERTEX STAGE <===
             VkPipelineVertexInputStateCreateInfo vertexInputInfo = VkPipelineVertexInputStateCreateInfo.callocStack(stack);
             vertexInputInfo.sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
-            vertexInputInfo.pVertexBindingDescriptions(getBindingDescription(vertexFormat));
-            vertexInputInfo.pVertexAttributeDescriptions(getAttributeDescriptions(vertexFormat));
+            vertexInputInfo.pVertexBindingDescriptions(getBindingDescription(vertexFormat, this.instancedChunkOffset));
+            vertexInputInfo.pVertexAttributeDescriptions(getAttributeDescriptions(vertexFormat, this.instancedChunkOffset));
 
             // ===> ASSEMBLY STAGE <===
             VkPipelineInputAssemblyStateCreateInfo inputAssembly = VkPipelineInputAssemblyStateCreateInfo.callocStack(stack);
@@ -234,6 +259,7 @@ public class Pipeline {
         JsonArray jsonUbos = JsonHelper.getArray(jsonObject, "UBOs", (JsonArray)null);
         JsonArray jsonSamplers = JsonHelper.getArray(jsonObject, "samplers", (JsonArray)null);
         JsonArray jsonPushConstants = JsonHelper.getArray(jsonObject, "PushConstants", (JsonArray)null);
+        this.instancedChunkOffset = JsonHelper.getBoolean(jsonObject, "instancedChunkOffset", false);
 
         int bindingsSize = 0;
 
@@ -340,15 +366,37 @@ public class Pipeline {
             poolInfo.pPoolSizes(poolSizes);
             poolInfo.maxSets(descriptorCount);
 
-            LongBuffer pDescriptorPool = stack.mallocLong(1);
+            LongBuffer pDescriptorPool = stack.callocLong(1);
 
             for(i = 0; i < imagesSize; ++i) {
+                // Retire rather than overwrite. The previous pool owns descriptor sets that
+                // in-flight command buffers may still be reading, so it cannot be destroyed
+                // here; it is released at a frame boundary once the device is idle. (Before
+                // this, the handle was simply dropped on the floor and the pool leaked.)
+                if (descriptorPools[i] != VK_NULL_HANDLE) {
+                    retiredPools.add(descriptorPools[i]);
+                }
+
                 if(vkCreateDescriptorPool(device, poolInfo, null, pDescriptorPool) != VK_SUCCESS) {
                     throw new RuntimeException("Failed to create descriptor pool");
                 }
                 descriptorPools[i] = pDescriptorPool.get(0);
+
+                // The cached handles belong to the pool we just retired.
+                frameDSCache[i].clear();
             }
         }
+
+        if (!retiredPools.isEmpty()) requestDescriptorInvalidation();
+    }
+
+    private final List<Long> retiredPools = new ArrayList<>();
+
+    private void destroyRetiredPools() {
+        for (int i = 0, n = retiredPools.size(); i < n; i++) {
+            vkDestroyDescriptorPool(device, retiredPools.get(i), null);
+        }
+        retiredPools.clear();
     }
 
     public void cleanUp() {
@@ -373,20 +421,30 @@ public class Pipeline {
         return dsUnit.descriptorSet;
     }
 
-    private static VkVertexInputBindingDescription.Buffer getBindingDescription(VertexFormat vertexFormat) {
+    private static VkVertexInputBindingDescription.Buffer getBindingDescription(VertexFormat vertexFormat,
+                                                                                boolean instancedChunkOffset) {
         VkVertexInputBindingDescription.Buffer bindingDescription =
-                VkVertexInputBindingDescription.callocStack(1);
+                VkVertexInputBindingDescription.callocStack(instancedChunkOffset ? 2 : 1);
 
-        bindingDescription.binding(0);
-        bindingDescription.stride(vertexFormat.getVertexSize());
-        bindingDescription.inputRate(VK_VERTEX_INPUT_RATE_VERTEX);
+        VkVertexInputBindingDescription vertexBinding = bindingDescription.get(0);
+        vertexBinding.binding(0);
+        vertexBinding.stride(vertexFormat.getVertexSize());
+        vertexBinding.inputRate(VK_VERTEX_INPUT_RATE_VERTEX);
+
+        if (instancedChunkOffset) {
+            VkVertexInputBindingDescription instanceBinding = bindingDescription.get(1);
+            instanceBinding.binding(1);
+            instanceBinding.stride(CHUNK_OFFSET_STRIDE);
+            instanceBinding.inputRate(VK_VERTEX_INPUT_RATE_INSTANCE);
+        }
 
         return bindingDescription;
     }
 
     // Fixed semantic locations for all shaders:
     // Position=0, Color=1, UV0(float)=2, UV2(short/lightmap)=3, Normal=4
-    private static VkVertexInputAttributeDescription.Buffer getAttributeDescriptions(VertexFormat vertexFormat) {
+    private static VkVertexInputAttributeDescription.Buffer getAttributeDescriptions(VertexFormat vertexFormat,
+                                                                                     boolean instancedChunkOffset) {
         List<VertexFormatElement> elements = vertexFormat.getElements();
 
         int size = elements.size();
@@ -395,6 +453,7 @@ public class Pipeline {
                 size--;
             }
         }
+        if (instancedChunkOffset) size++;
 
         VkVertexInputAttributeDescription.Buffer attributeDescriptions =
                 VkVertexInputAttributeDescription.callocStack(size);
@@ -448,6 +507,16 @@ public class Pipeline {
 
             desc.offset(((VertexFormatMixed)(vertexFormat)).getOffset(descIdx));
             descIdx++;
+        }
+
+        if (instancedChunkOffset) {
+            // Location 5: per-chunk translation, one per instance, from binding 1.
+            // 4 is already taken by NORMAL.
+            VkVertexInputAttributeDescription desc = attributeDescriptions.get(descIdx);
+            desc.binding(1);
+            desc.location(5);
+            desc.format(VK_FORMAT_R32G32B32_SFLOAT);
+            desc.offset(0);
         }
 
         return attributeDescriptions.rewind();
@@ -587,9 +656,51 @@ public class Pipeline {
         return fun;
     }
 
+    /**
+     * Per-frame hook. Deliberately does nothing now: the cached descriptor sets stay valid
+     * across frames, so resetting the pool here would throw away every set and force a
+     * vkAllocateDescriptorSets + vkUpdateDescriptorSets for each texture on every frame.
+     * Use {@link #invalidateAllDescriptorSets()} when the underlying resources change.
+     */
     public void resetDescriptorPool(int i) {
-        this.resetDescriptorPoolFun.accept(i);
-        frameDSCache[i].clear();
+    }
+
+    /** Drops every cached set and recycles the pools. Not safe while frames are in flight. */
+    public void invalidateDescriptorSets() {
+        destroyRetiredPools();
+        for (int i = 0; i < imagesSize; i++) {
+            this.resetDescriptorPoolFun.accept(i);
+            frameDSCache[i].clear();
+        }
+    }
+
+    private static boolean descriptorInvalidationPending = false;
+
+    /**
+     * Requests that every cached descriptor set be dropped. Deferred rather than immediate:
+     * the sets are typically referenced by command buffers that are still in flight when a
+     * texture is swapped or a UBO buffer is resized mid-frame.
+     */
+    public static void requestDescriptorInvalidation() {
+        descriptorInvalidationPending = true;
+    }
+
+    /** Runs a pending invalidation. Called at frame start, where stalling the device is safe. */
+    public static void processPendingDescriptorInvalidation() {
+        if (!descriptorInvalidationPending) return;
+        descriptorInvalidationPending = false;
+        vkDeviceWaitIdle(device);
+        invalidateAllDescriptorSets();
+    }
+
+    /**
+     * Invalidates the descriptor sets of every pipeline. Callers must ensure the GPU is idle
+     * (or at least that no in-flight command buffer still references the sets) beforehand.
+     */
+    public static void invalidateAllDescriptorSets() {
+        for (int i = 0, n = ALL_PIPELINES.size(); i < n; i++) {
+            ALL_PIPELINES.get(i).invalidateDescriptorSets();
+        }
     }
 
     // Last-state cache: skip HashMap lookup when state hasn't changed between draws.
@@ -624,6 +735,8 @@ public class Pipeline {
 
     public PushConstant getPushConstant() { return pushConstant; }
 
+    public boolean hasPushConstant() { return pushConstant.getSize() > 0; }
+
     public List<String> getSamplers() { return samplers; }
 
     public long getLayout() { return pipelineLayout; }
@@ -654,14 +767,31 @@ public class Pipeline {
             }
         }
 
-        Long cached = frameDSCache[frame].get(texKey);
-        if (cached != null) return cached;
+        long cached = frameDSCache[frame].get(texKey);
+        if (cached != LongLongMap.NOT_FOUND) {
+            if (PerformanceProfiler.ENABLED) PerformanceProfiler.dsCacheHits++;
+            // The set is reused as-is, so the layout transition that writeDescriptorSetForDynamic
+            // would have done must still happen: a texture re-uploaded since the set was built is
+            // back in TRANSFER_DST. readOnlyLayout() early-returns when the layout already matches.
+            ensureBoundTexturesReadable();
+            return cached;
+        }
+
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.dsCacheMisses++;
 
         // Allocate and write a new descriptor set (samplers + UBO bindings with offset=0)
         long ds = allocateNewDescriptorSet(frame);
         writeDescriptorSetForDynamic(ds, frame, uniformBuffers);
         frameDSCache[frame].put(texKey, ds);
         return ds;
+    }
+
+    private void ensureBoundTexturesReadable() {
+        int n = samplers.size();
+        if (n == 0) return;
+        VTextureSelector.getBoundTexture().readOnlyLayout();
+        if (n > 1) VTextureSelector.getLightTexture().readOnlyLayout();
+        if (n > 2) VTextureSelector.getOverlayTexture().readOnlyLayout();
     }
 
     private long allocateNewDescriptorSet(int frame) {

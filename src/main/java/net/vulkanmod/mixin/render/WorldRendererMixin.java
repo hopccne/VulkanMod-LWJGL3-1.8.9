@@ -7,7 +7,6 @@ import net.minecraft.entity.Entity;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.FrustumCuller;
 import net.vulkanmod.vulkan.VRenderSystem;
-import net.vulkanmod.vulkan.compute.OcclusionCullingCompute;
 import net.vulkanmod.vulkan.render.EntityInstanceRenderer;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
@@ -65,15 +64,11 @@ public class WorldRendererMixin {
             // Frustum update may fail early in init
         }
 
-        // Initialize GPU occlusion culling on first frame
-        OcclusionCullingCompute occlusionCulling = OcclusionCullingCompute.getInstance();
-        if (!occlusionCulling.isInitialized()) {
-            occlusionCulling.init();
-        }
-        occlusionCulling.beginFrame();
-
         // Begin entity instance collection for this frame
         EntityInstanceRenderer.getInstance().beginFrame();
+
+        net.vulkanmod.vulkan.EntityOcclusionCuller.beginFrame();
+
     }
 
     // renderEntities also runs after camera setup — sync again in case

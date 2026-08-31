@@ -55,7 +55,8 @@ public class UniformBuffers {
 
         this.bufferSize = newSize;
 
-        System.out.println("resized UniformBuffer to: " + newSize);
+        // Cached descriptor sets point at the old VkBuffer handles.
+        net.vulkanmod.vulkan.Pipeline.requestDescriptorInvalidation();
     }
 
     public void reset() {

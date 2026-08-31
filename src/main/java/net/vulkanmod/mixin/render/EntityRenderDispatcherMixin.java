@@ -4,6 +4,7 @@ import net.minecraft.client.render.CameraView;
 import net.minecraft.client.render.entity.EntityRenderDispatcher;
 import net.minecraft.entity.Entity;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.vulkan.EntityOcclusionCuller;
 import net.vulkanmod.vulkan.FrustumCuller;
 import net.vulkanmod.vulkan.VRenderSystem;
 import org.spongepowered.asm.mixin.Mixin;
@@ -26,6 +27,13 @@ public class EntityRenderDispatcherMixin {
         double fogEndSq = (double) fogEnd * fogEnd;
         double distSq = FrustumCuller.getDistanceSq(entity.x, entity.y + entity.height * 0.5, entity.z);
         if (distSq > fogEndSq) {
+            cir.setReturnValue(false);
+            return;
+        }
+
+        // Occlusion: MC only frustum-culls entities, so a mob behind a wall is still fully
+        // modelled and submitted.
+        if (!EntityOcclusionCuller.isVisible(entity, camX, camY, camZ)) {
             cir.setReturnValue(false);
         }
     }

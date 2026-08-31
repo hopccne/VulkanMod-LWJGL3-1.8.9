@@ -1,12 +1,29 @@
 package net.vulkanmod.vulkan;
 
 import net.vulkanmod.Initializer;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 
-/**
- * Comprehensive per-frame profiler for the entire Vulkan render pipeline.
- * Reports every 5 seconds to the game log with full breakdown.
- */
+import java.nio.LongBuffer;
+
+import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.VK10.*;
+
 public class PerformanceProfiler {
+
+    /**
+     * Off unless -Dvulkanmod.profiler=true. The fine grained counters below sit inside the
+     * per-draw path, where a System.nanoTime() pair costs more than several of the operations
+     * it is trying to measure, so nothing is instrumented at all in a normal run.
+     */
+    public static final boolean ENABLED = Boolean.getBoolean("vulkanmod.profiler");
+
+    /** Fine grained per-draw timers. Skewing but occasionally necessary. */
+    public static final boolean DETAILED = ENABLED && Boolean.getBoolean("vulkanmod.profiler.detailed");
+
+    public static long now() { return ENABLED ? System.nanoTime() : 0L; }
+
 
     // ── Frame-level timing (ns, accumulated over report interval) ──
     public static long frameCount = 0;
@@ -85,6 +102,85 @@ public class PerformanceProfiler {
     public static int ubResizeCount = 0;
     public static int dsPoolResizeCount = 0;
 
+
+    // ── GPU timing (vkCmdWriteTimestamp) ──
+    //
+    // Two timestamps per in-flight frame, straddling the render pass. Results are read one
+    // full frame late so the query never stalls the CPU waiting for the GPU. This is the only
+    // way to answer the question that decides every optimisation: CPU bound or GPU bound?
+    private static long queryPool = VK_NULL_HANDLE;
+    private static int queryFrames = 0;
+    private static float timestampPeriodNs = 0.0f;
+    private static boolean[] queryWritten;
+
+    public static long gpuTimeNs = 0;
+    public static int gpuSamples = 0;
+
+    public static void initGpuTimers(int framesInFlight) {
+        if (!ENABLED || queryPool != VK_NULL_HANDLE) return;
+
+        timestampPeriodNs = Vulkan.deviceProperties.limits().timestampPeriod();
+        if (timestampPeriodNs <= 0.0f) {
+            Initializer.LOGGER.warn("[Profiler] Device reports no timestamp support; GPU timing disabled");
+            return;
+        }
+
+        queryFrames = framesInFlight;
+        queryWritten = new boolean[framesInFlight];
+
+        try (MemoryStack stack = stackPush()) {
+            VkQueryPoolCreateInfo info = VkQueryPoolCreateInfo.callocStack(stack);
+            info.sType(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+            info.queryType(VK_QUERY_TYPE_TIMESTAMP);
+            info.queryCount(framesInFlight * 2);
+
+            LongBuffer pPool = stack.callocLong(1);
+            if (vkCreateQueryPool(Vulkan.getDevice(), info, null, pPool) != VK_SUCCESS) {
+                Initializer.LOGGER.warn("[Profiler] Failed to create timestamp query pool");
+                return;
+            }
+            queryPool = pPool.get(0);
+        }
+        Initializer.LOGGER.info("[Profiler] GPU timing enabled (timestampPeriod={}ns)", timestampPeriodNs);
+    }
+
+    /** Reads back the previous result for this frame slot, then restarts the pair. */
+    public static void beginGpuFrame(VkCommandBuffer cmd, int frame) {
+        if (queryPool == VK_NULL_HANDLE) return;
+
+        if (queryWritten[frame]) {
+            try (MemoryStack stack = stackPush()) {
+                LongBuffer results = stack.callocLong(2);
+                // No WAIT bit: if the pair is not ready we simply skip this sample.
+                int r = vkGetQueryPoolResults(Vulkan.getDevice(), queryPool, frame * 2, 2,
+                        results, Long.BYTES, VK_QUERY_RESULT_64_BIT);
+                if (r == VK_SUCCESS) {
+                    long delta = results.get(1) - results.get(0);
+                    if (delta > 0) {
+                        gpuTimeNs += (long) (delta * timestampPeriodNs);
+                        gpuSamples++;
+                    }
+                }
+            }
+        }
+
+        vkCmdResetQueryPool(cmd, queryPool, frame * 2, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, frame * 2);
+        queryWritten[frame] = true;
+    }
+
+    public static void endGpuFrame(VkCommandBuffer cmd, int frame) {
+        if (queryPool == VK_NULL_HANDLE) return;
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, frame * 2 + 1);
+    }
+
+    public static void cleanUpGpuTimers() {
+        if (queryPool != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(Vulkan.getDevice(), queryPool, null);
+            queryPool = VK_NULL_HANDLE;
+        }
+    }
+
     // ── Reporting ──
     private static long lastReportTime = System.nanoTime();
     private static final long REPORT_INTERVAL_NS = 5_000_000_000L; // 5 seconds
@@ -133,6 +229,18 @@ public class PerformanceProfiler {
         sb.append("╠──────────────────────────────────────────────────────────────────╣\n");
         sb.append(String.format("║ DRAW CALLS: %d total (%.1f/frame), %d persistent\n", dc, drawsPerFrame, drawPersistentCount));
         sb.append(String.format("║   tessellator draws: %.1f µs avg/frame\n", tessellatorDrawTotalNs / 1000.0 / fc));
+        if (net.vulkanmod.vulkan.EntityOcclusionCuller.ENABLED) {
+            sb.append(String.format("║   ENTITY OCCLUSION: %d culled, %d raycast tests (this frame)\n",
+                    net.vulkanmod.vulkan.EntityOcclusionCuller.culledThisFrame,
+                    net.vulkanmod.vulkan.EntityOcclusionCuller.testedThisFrame));
+        }
+        if (Drawer.indirectFlushCount > 0) {
+            sb.append(String.format("║   BATCHED TERRAIN: %.1f indirect flushes/frame, %.1f chunks/flush\n",
+                    (double) Drawer.indirectFlushCount / fc,
+                    (double) Drawer.indirectCmdTotal / Drawer.indirectFlushCount));
+            sb.append(String.format("║     -> %.0f chunk draws collapsed into %.1f draw calls per frame\n",
+                    (double) Drawer.indirectCmdTotal / fc, (double) Drawer.indirectFlushCount / fc));
+        }
         sb.append(String.format("║   VB mixin draws:    %.1f µs avg/frame\n", vbMixinDrawTotalNs / 1000.0 / fc));
 
         if (dc > 0) {
@@ -198,6 +306,23 @@ public class PerformanceProfiler {
             sb.append(String.format("║   TOTAL CPU/frame:   %8.1f µs  (budget@60fps: 16666µs)\n", allDrawWork + frameOverhead));
         }
 
+        // The question that matters: is the frame limited by this thread or by the GPU?
+        sb.append("╠──────────────────────────────────────────────────────────────────╣\n");
+        if (gpuSamples > 0) {
+            double gpuMsAvg = gpuTimeNs / 1_000_000.0 / gpuSamples;
+            double frameMsAvg = 1000.0 / fps;
+            double cpuMsAvg = avgFrame_us / 1000.0;
+            sb.append(String.format("║ GPU TIME:  %8.2f ms/frame  (%d samples)\n", gpuMsAvg, gpuSamples));
+            sb.append(String.format("║ WALL TIME: %8.2f ms/frame\n", frameMsAvg));
+            String verdict;
+            if (gpuMsAvg > frameMsAvg * 0.85) verdict = "GPU BOUND - shrink work per pixel/vertex";
+            else if (cpuMsAvg > frameMsAvg * 0.5) verdict = "CPU BOUND - shrink draw calls / per-draw work";
+            else verdict = "neither saturated - likely vsync or a stall elsewhere";
+            sb.append(String.format("║ VERDICT:   %s\n", verdict));
+        } else {
+            sb.append("║ GPU TIME:  unavailable (no timestamp samples)\n");
+        }
+
         sb.append("╚══════════════════════════════════════════════════════════════════╝");
 
         Initializer.LOGGER.info(sb.toString());
@@ -221,5 +346,7 @@ public class PerformanceProfiler {
         vertexCopyNs = 0; vertexCopyBytes = 0;
         pushConstantNs = 0; pushConstantCount = 0;
         vbResizeCount = 0; ubResizeCount = 0; dsPoolResizeCount = 0;
+        gpuTimeNs = 0; gpuSamples = 0;
+        Drawer.indirectFlushCount = 0; Drawer.indirectCmdTotal = 0;
     }
 }

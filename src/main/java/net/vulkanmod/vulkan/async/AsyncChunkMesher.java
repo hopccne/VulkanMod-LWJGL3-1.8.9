@@ -8,6 +8,7 @@ import net.vulkanmod.vulkan.memory.VertexBuffer;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -60,6 +61,11 @@ public class AsyncChunkMesher {
      */
     public Future<MeshResult> submitMeshTask(ByteBuffer vertexData, int vertexCount,
                                               int vertexSize, int normalOffset) {
+        return submitMeshTask(vertexData, vertexCount, vertexSize, normalOffset, -1);
+    }
+
+    public Future<MeshResult> submitMeshTask(ByteBuffer vertexData, int vertexCount,
+                                              int vertexSize, int normalOffset, int positionOffset) {
         pendingTasks.incrementAndGet();
 
         // Copy vertex data to a thread-owned buffer (input may be reused)
@@ -71,7 +77,7 @@ public class AsyncChunkMesher {
 
         return executor.submit(() -> {
             try {
-                return processMesh(dataCopy, vertexCount, vertexSize, normalOffset);
+                return processMesh(dataCopy, vertexCount, vertexSize, normalOffset, positionOffset);
             } finally {
                 pendingTasks.decrementAndGet();
                 completedTasks.incrementAndGet();
@@ -83,27 +89,39 @@ public class AsyncChunkMesher {
      * Process mesh on worker thread: classify faces by normal, reorder quads
      * by direction for CPU face culling.
      */
-    private MeshResult processMesh(byte[] srcData, int vertexCount, int vertexSize, int normalOffset) {
+    private MeshResult processMesh(byte[] srcData, int vertexCount, int vertexSize,
+                                   int normalOffset, int positionOffset) {
         int quadCount = vertexCount / 4;
         int quadBytes = 4 * vertexSize;
 
-        if (normalOffset < 0 || quadCount <= 0) {
-            // No normals — return raw data
+        boolean useNormals = normalOffset >= 0;
+        boolean useGeometry = !useNormals && positionOffset >= 0;
+
+        if (quadCount <= 0 || (!useNormals && !useGeometry)) {
             return new MeshResult(srcData, vertexCount, null, null, false);
         }
 
-        // Classify each quad by normal direction
+        ByteBuffer view = useGeometry
+                ? ByteBuffer.wrap(srcData).order(ByteOrder.nativeOrder())
+                : null;
+
+        // Classify each quad by facing direction
         int[] quadDirs = new int[quadCount];
         int[] dirCounts = new int[7];
 
         for (int q = 0; q < quadCount; q++) {
-            int base = q * quadBytes + normalOffset;
-            if (base + 2 < srcData.length) {
-                quadDirs[q] = classifyNormal(srcData[base], srcData[base + 1], srcData[base + 2]);
+            int quadBase = q * quadBytes;
+            int dir;
+            if (useNormals) {
+                int base = quadBase + normalOffset;
+                dir = (base + 2 < srcData.length)
+                        ? classifyNormal(srcData[base], srcData[base + 1], srcData[base + 2])
+                        : 6;
             } else {
-                quadDirs[q] = 6; // UNDEFINED
+                dir = classifyGeometric(view, quadBase + positionOffset, vertexSize, srcData.length);
             }
-            dirCounts[quadDirs[q]]++;
+            quadDirs[q] = dir;
+            dirCounts[dir]++;
         }
 
         // Compute start offsets per direction
@@ -124,6 +142,53 @@ public class AsyncChunkMesher {
         }
 
         return new MeshResult(reordered, quadCount * 4, dirCounts.clone(), dirStart.clone(), true);
+    }
+
+    /**
+     * Derives a quad's facing from its own geometry.
+     *
+     * <p>VertexFormats.BLOCK carries no NORMAL element, so there is nothing to read: the facing
+     * has to come from the winding. For a counter-clockwise quad, (v1-v0) x (v2-v0) is the
+     * outward normal. Degenerate quads fall back to UNDEFINED, which is never culled.
+     */
+    private static int classifyGeometric(ByteBuffer data, int posBase, int vertexSize, int dataLength) {
+        if (posBase + 2 * vertexSize + 12 > dataLength) return 6;
+
+        float x0 = data.getFloat(posBase);
+        float y0 = data.getFloat(posBase + 4);
+        float z0 = data.getFloat(posBase + 8);
+
+        int p1 = posBase + vertexSize;
+        float ax = data.getFloat(p1) - x0;
+        float ay = data.getFloat(p1 + 4) - y0;
+        float az = data.getFloat(p1 + 8) - z0;
+
+        int p2 = posBase + 2 * vertexSize;
+        float bx = data.getFloat(p2) - x0;
+        float by = data.getFloat(p2 + 4) - y0;
+        float bz = data.getFloat(p2 + 8) - z0;
+
+        float nx = ay * bz - az * by;
+        float ny = az * bx - ax * bz;
+        float nz = ax * by - ay * bx;
+
+        float fax = Math.abs(nx), fay = Math.abs(ny), faz = Math.abs(nz);
+        float sum = fax + fay + faz;
+        if (sum < 1.0e-6f) return 6;
+
+        // Only bucket a quad by direction when its normal is genuinely axis aligned.
+        //
+        // The face mask culls a whole direction using a test that is only valid for flat,
+        // axis-aligned faces ("is the camera above the top of this section"). Anything angled --
+        // cross-shaped plants, torches, fences, stairs, rails -- has a diagonal normal, and
+        // assigning it to its dominant axis meant it got culled at angles from which it is
+        // plainly visible. Those go to UNDEFINED, which is never culled.
+        float max = Math.max(fax, Math.max(fay, faz));
+        if (sum - max > 1.0e-4f * max) return 6;
+
+        if (fay >= fax && fay >= faz) return ny > 0 ? 1 : 0;
+        if (fax >= fay && fax >= faz) return nx > 0 ? 5 : 4;
+        return nz > 0 ? 3 : 2;
     }
 
     private static int classifyNormal(byte nx, byte ny, byte nz) {

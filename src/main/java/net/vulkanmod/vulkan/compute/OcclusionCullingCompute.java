@@ -31,6 +31,16 @@ import static org.lwjgl.vulkan.VK10.*;
  * This eliminates CPU-side frustum/occlusion checks entirely.
  */
 public class OcclusionCullingCompute {
+    // NOT WIRED UP. addSection() has no callers, so sectionCount is always 0 and a dispatch
+    // would cull nothing. init() is no longer called either -- it was allocating compute
+    // pipelines and buffers every session for a subsystem that never ran.
+    //
+    // Chunk occlusion currently comes from Minecraft's own visibility graph
+    // (ChunkAssemblyHelper.isVisibleThrough, walked by WorldRenderer.setupTerrain), which is
+    // what fills visibleChunks. Reviving this class only pays off as a hierarchical-Z pass,
+    // and that needs the render pass to stop discarding depth -- see the note in
+    // Vulkan.createRenderPass about storeOp.
+
     private static OcclusionCullingCompute INSTANCE;
 
     private static final VkDevice device = Vulkan.getDevice();

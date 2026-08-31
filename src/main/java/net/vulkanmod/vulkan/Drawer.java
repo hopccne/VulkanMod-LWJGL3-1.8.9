@@ -2,10 +2,12 @@ package net.vulkanmod.vulkan;
 
 import net.minecraft.client.render.VertexFormat;
 import net.vulkanmod.vulkan.FrustumCuller;
-import net.vulkanmod.vulkan.compute.OcclusionCullingCompute;
+import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.memory.*;
 import net.vulkanmod.vulkan.render.EntityInstanceRenderer;
 import net.vulkanmod.vulkan.shader.PushConstant;
+import net.vulkanmod.vulkan.texture.VTextureSelector;
+import net.vulkanmod.vulkan.texture.VulkanImage;
 import net.vulkanmod.vulkan.util.VUtil;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -48,6 +50,19 @@ public class Drawer {
     private static final Pipeline.PipelineState cachedPipelineState = new Pipeline.PipelineState(
             Pipeline.DEFAULT_BLEND_STATE, Pipeline.DEFAULT_DEPTH_STATE, Pipeline.DEFAULT_LOGICOP_STATE, Pipeline.DEFAULT_COLORMASK);
 
+    // Redundant UBO upload / descriptor bind elimination.
+    //
+    // Every chunk in a terrain layer now produces identical UBO contents (the camera MVP; the
+    // per-chunk translation travels as a push constant), so the upload and the descriptor bind
+    // only have to happen once for the whole layer instead of once per chunk. The comparison is
+    // a memcmp over ~64-96 bytes, far cheaper than the mapped-memory write plus driver call it
+    // avoids.
+    private static byte[] lastUboBytes = new byte[0];
+    private static int lastUboByteCount = -1;
+    private static final int[] lastUboOffsets = new int[8];
+    private static Pipeline lastUboPipeline;
+    private static long lastBoundDS = 0;
+
     // Redundant buffer bind elimination
     private static long lastBoundVB = 0;
     private static long lastBoundVBOffset = -1;
@@ -59,11 +74,56 @@ public class Drawer {
     private static final LongBuffer drawVBId = MemoryUtil.memAllocLong(1);
     private static final LongBuffer drawVBOffset = MemoryUtil.memAllocLong(1);
 
-    // Indirect draw buffer for batched chunk rendering
+    // ── Batched terrain: one indirect multi-draw per layer ──
+    //
+    // Every chunk mesh lives in a shared ChunkArena, so a single vertex bind covers the whole
+    // batch and each command picks its mesh with vertexOffset. The per-chunk translation cannot
+    // ride in a push constant (those cannot change between indirect commands), so it goes in an
+    // instance-rate binding addressed by firstInstance.
     private static final int INDIRECT_CMD_SIZE = 20; // VkDrawIndexedIndirectCommand = 5 * 4 bytes
-    private static final int MAX_INDIRECT_CMDS = 512;
-    private ByteBuffer indirectDrawBuffer;
-    private int indirectCmdCount = 0;
+    private static final int MAX_INDIRECT_CMDS = 16384;
+
+    /** Batching is on by default; -Dvulkanmod.mdi=false falls back to one draw per chunk. */
+    public static final boolean MDI_ENABLED = !"false".equalsIgnoreCase(System.getProperty("vulkanmod.mdi"));
+
+    private IndirectBuffer[] indirectBuffers;   // per frame in flight
+    private IndirectBuffer[] instanceBuffers;   // per frame in flight
+    private IndirectBuffer zeroInstanceBuffer;  // 16 zero bytes, bound for non-batched draws
+
+    private int mdiCmdCount = 0;
+    private ChunkArena mdiArena = null;
+    private Pipeline mdiPipeline = null;
+    private long mdiIndexBuffer = 0;
+    private long mdiIndexOffset = 0;
+    // Captured when the batch opens. The batch is emitted later, by which time the caller that
+    // triggered the flush may already have bound its own textures and blend state -- so the
+    // batch has to carry its own and restore them around the flush.
+    private long mdiPipelineHandle = 0;
+    private VulkanImage mdiBoundTex = null;
+    private VulkanImage mdiLightTex = null;
+    // Frozen copy of the UBO contents at the moment the batch opened.
+    //
+    // The batch is emitted later, and re-running ubo.update() at that point would read whatever
+    // MVP / fog / colour modulator the caller that triggered the flush has since installed --
+    // which drew the entire terrain with the tessellator's matrix. Snapshotting the bytes makes
+    // the flush independent of live VRenderSystem state instead of relying on remembering to
+    // save and restore each individual piece of it.
+    private ByteBuffer mdiUboSnapshot;
+    private final int[] mdiUboOffsets = new int[8];
+    private final int[] mdiUboSizes = new int[8];
+    private int mdiUboCount = 0;
+
+    // Write cursor into this frame's indirect/instance buffers, and the slice the open batch
+    // owns. Several batches are emitted per frame (one per layer, plus whatever splits them),
+    // and vkCmdDrawIndexedIndirect only *records* a pointer -- the GPU reads the commands when
+    // the frame executes. Every batch therefore needs its own region: writing each one from
+    // index 0 let a later batch overwrite the commands of an earlier one that had already been
+    // recorded but not yet run.
+    private int mdiFrameCursor = 0;
+    private int mdiBatchBase = 0;
+
+    public static long indirectFlushCount = 0;
+    public static long indirectCmdTotal = 0;
 
     // --- Entity draw batch accumulation ---
     // Batches all cuboid faces within a single ModelPart into one draw call.
@@ -125,9 +185,28 @@ public class Drawer {
         triangleStripIndexBuffer = new AutoIndexBuffer(1000, AutoIndexBuffer.DrawType.TRIANGLE_STRIP);
         trianglesIndexBuffer = new AutoIndexBuffer(10000, AutoIndexBuffer.DrawType.TRIANGLES);
 
-        indirectDrawBuffer = MemoryUtil.memAlloc(INDIRECT_CMD_SIZE * MAX_INDIRECT_CMDS);
+        // Always allocated, even when batching is off: the terrain pipeline declares the
+        // instance-rate binding unconditionally (it comes from the shader JSON), and a draw with
+        // binding 1 left unbound reads undefined vertex data.
+        zeroInstanceBuffer = new IndirectBuffer(Pipeline.CHUNK_OFFSET_STRIDE);
+        ByteBuffer z = zeroInstanceBuffer.map();
+        for (int i = 0; i < Pipeline.CHUNK_OFFSET_STRIDE; ++i) z.put(i, (byte) 0);
+
+        if (MDI_ENABLED && Vulkan.supportsIndirectTerrain()) {
+            indirectBuffers = new IndirectBuffer[MAX_FRAMES_IN_FLIGHT];
+            instanceBuffers = new IndirectBuffer[MAX_FRAMES_IN_FLIGHT];
+            for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+                indirectBuffers[i] = new IndirectBuffer(INDIRECT_CMD_SIZE * MAX_INDIRECT_CMDS);
+                instanceBuffers[i] = new IndirectBuffer(Pipeline.CHUNK_OFFSET_STRIDE * MAX_INDIRECT_CMDS);
+            }
+            Initializer.LOGGER.info("[Drawer] Batched terrain enabled (multi-draw indirect)");
+        } else if (MDI_ENABLED) {
+            Initializer.LOGGER.info("[Drawer] Batched terrain unavailable: device lacks multiDrawIndirect / drawIndirectFirstInstance");
+        }
 
         createSyncObjects();
+
+        PerformanceProfiler.initGpuTimers(MAX_FRAMES_IN_FLIGHT);
 
         // boolean[] elements default to false in Java — no initialization needed
 
@@ -158,6 +237,81 @@ public class Drawer {
         lastBoundVB = 0;
         lastBoundVBOffset = -1;
         lastBoundIB = 0;
+        lastUboByteCount = -1;
+        lastUboPipeline = null;
+        lastBoundDS = 0;
+    }
+
+    /**
+     * Uploads the pipeline's UBOs and binds its descriptor set, skipping both when nothing has
+     * changed since the previous draw. Returns with drawDynOffsets holding the offsets to use.
+     */
+    private void bindUniformsAndDescriptors(Pipeline pipeline) {
+        VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
+
+        List<UBO> ubos = pipeline.getUBOs();
+        int uboCount = ubos.size();
+
+        // Refresh the CPU-side contents first; this is pure arithmetic, no driver involvement.
+        int totalBytes = 0;
+        for (int i = 0; i < uboCount; i++) {
+            UBO ubo = ubos.get(i);
+            ubo.update();
+            totalBytes += ubo.getBuffer().remaining();
+        }
+
+        boolean reuse = pipeline == lastUboPipeline && lastUboByteCount == totalBytes && uboCount <= lastUboOffsets.length;
+        if (reuse) {
+            int p = 0;
+            for (int i = 0; i < uboCount && reuse; i++) {
+                ByteBuffer buf = ubos.get(i).getBuffer();
+                int n = buf.remaining();
+                for (int j = 0; j < n; j++) {
+                    if (lastUboBytes[p + j] != buf.get(buf.position() + j)) { reuse = false; break; }
+                }
+                p += n;
+            }
+        }
+
+        if (reuse) {
+            for (int i = 0; i < uboCount; i++) drawDynOffsets.put(i, lastUboOffsets[i]);
+        } else {
+            if (lastUboBytes.length < totalBytes) lastUboBytes = new byte[totalBytes];
+            int p = 0;
+            for (int i = 0; i < uboCount; i++) {
+                UBO ubo = ubos.get(i);
+                ByteBuffer buf = ubo.getBuffer();
+                int n = buf.remaining();
+                for (int j = 0; j < n; j++) lastUboBytes[p + j] = buf.get(buf.position() + j);
+                p += n;
+
+                int dynamicOffset = uniformBuffers.getUsedBytes();
+                drawDynOffsets.put(i, dynamicOffset);
+                if (i < lastUboOffsets.length) lastUboOffsets[i] = dynamicOffset;
+                uniformBuffers.uploadUBO(buf, dynamicOffset, imageIndex);
+            }
+            lastUboByteCount = totalBytes;
+            lastUboPipeline = pipeline;
+        }
+
+        long descriptorSet = pipeline.getOrCreateDescriptorSet(imageIndex, uniformBuffers);
+
+        // The descriptor set carries the UBO base and the samplers; the per-draw offset comes in
+        // as a dynamic offset, so the bind can be skipped only when both are unchanged.
+        if (descriptorSet == lastBoundDS && reuse) return;
+
+        drawDS.put(0, descriptorSet);
+        IntBuffer pDynOffsets = null;
+        if (uboCount > 0) {
+            drawDynOffsets.limit(uboCount);
+            pDynOffsets = drawDynOffsets;
+        }
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                pipeline.getLayout(), 0, drawDS, pDynOffsets);
+        if (uboCount > 0) {
+            drawDynOffsets.limit(drawDynOffsets.capacity());
+        }
+        lastBoundDS = descriptorSet;
     }
 
     /**
@@ -167,6 +321,7 @@ public class Drawer {
     public void drawPersistent(VertexBuffer persistentVB, int vertexCount, int drawMode, VertexFormat vertexFormat) {
         assertCommandBufferState();
         if (vertexCount <= 0) return;
+        flushTerrainBatch();
 
         AutoIndexBuffer autoIndexBuffer;
         if (drawMode == 7) {
@@ -204,6 +359,7 @@ public class Drawer {
         else throw new RuntimeException("unknown drawMode: " + drawMode);
 
         uploadBindAndDraw(boundPipeline, persistentVB, autoIndexBuffer.getIndexBuffer(), indexCount);
+        if (PerformanceProfiler.ENABLED) { PerformanceProfiler.drawCallCount++; PerformanceProfiler.drawPersistentCount++; }
         currentIndex++;
     }
 
@@ -211,6 +367,7 @@ public class Drawer {
         assertCommandBufferState();
 
         if (!(vertexCount > 0)) return;
+        flushTerrainBatch();
 
         AutoIndexBuffer autoIndexBuffer;
         if (drawMode == 7) {
@@ -262,9 +419,32 @@ public class Drawer {
 
         if (skipRendering) return;
 
+        final long tPassStart = PerformanceProfiler.now();
+
+        final long tFence = PerformanceProfiler.now();
         vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.fenceWaitNs += PerformanceProfiler.now() - tFence;
+
+        // Baseline for the frame: no chunk offset, and no camera matrix until setupTerrain
+        // establishes one (a menu frame never renders terrain at all).
+        VRenderSystem.clearChunkOffset();
+        VRenderSystem.invalidateCameraMvp();
+        invalidateLayerCache();
+        ChunkArena.tickAll();
+        mdiCmdCount = 0;
+        mdiFrameCursor = 0;
+
+        // Apply any deferred descriptor-set invalidation (texture swap, UBO resize) now that
+        // we are between frames.
+        Pipeline.processPendingDescriptorInvalidation();
+
+        // Retire the transfer command buffers/fences submitted last frame. Without this the
+        // TransferQueue pool only recycles on swap chain recreation, so a session leaks one
+        // VkCommandBuffer + VkFence per texture upload until the driver runs out of handles.
+        Synchronization.waitFences();
 
         // Acquire swap chain image BEFORE recording commands
+        final long tAcquire = PerformanceProfiler.now();
         try (MemoryStack stack = stackPush()) {
             IntBuffer pImageIndex = stack.mallocInt(1);
             int vkResult = vkAcquireNextImageKHR(device, Vulkan.getSwapChain(), VUtil.UINT64_MAX,
@@ -280,10 +460,13 @@ public class Drawer {
             }
             imageIndex = pImageIndex.get(0);
         }
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.acquireImageNs += PerformanceProfiler.now() - tAcquire;
 
         MemoryManager.freeBuffers();
 
+        final long tDesc = PerformanceProfiler.now();
         resetDescriptors();
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.resetDescriptorsNs += PerformanceProfiler.now() - tDesc;
 
         vkResetCommandBuffer(commandBuffers.get(imageIndex), 0);
 
@@ -312,18 +495,12 @@ public class Drawer {
                 throw new RuntimeException("Failed to begin recording command buffer:" + err);
             }
 
-            // GPU occlusion culling: dispatch compute shader BEFORE render pass
-            // Compute shaders cannot run inside a render pass in Vulkan
-            OcclusionCullingCompute occlusionCulling = OcclusionCullingCompute.getInstance();
-            if (occlusionCulling.isInitialized() && occlusionCulling.getSectionCount() > 0) {
-                float[] vpMatrix = VRenderSystem.getVPMatrixArray();
-                if (vpMatrix != null) {
-                    occlusionCulling.dispatch(commandBuffer, vpMatrix,
-                            (float) FrustumCuller.getCameraX(),
-                            (float) FrustumCuller.getCameraY(),
-                            (float) FrustumCuller.getCameraZ());
-                }
-            }
+            PerformanceProfiler.beginGpuFrame(commandBuffer, currentFrame);
+
+            // (The GPU occlusion compute dispatch that used to sit here was dead: nothing ever
+            // called OcclusionCullingCompute.addSection(), so getSectionCount() was always 0 and
+            // the guard never passed. Chunk occlusion comes from Minecraft's own visibility
+            // graph in setupTerrain; see the note on OcclusionCullingCompute.)
 
             renderPassInfo.framebuffer(getSwapChainFramebuffers().get(imageIndex));
 
@@ -340,11 +517,18 @@ public class Drawer {
             activeCommandBuffers[imageIndex] = true;
             renderPassStarted = true;
         }
+
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.initiateRenderPassTotalNs += PerformanceProfiler.now() - tPassStart;
+        }
     }
 
     public void endRenderPass() {
         if (skipRendering) return;
         if (!renderPassStarted) return;
+
+        // Emit anything still sitting in the terrain batch before the pass closes.
+        flushTerrainBatch();
 
         // Flush entity instanced rendering before ending the pass
         EntityInstanceRenderer.getInstance().flushFrame(this);
@@ -352,9 +536,12 @@ public class Drawer {
         // Invalidate per-layer cache at end of render pass
         invalidateLayerCache();
 
+        final long tEnd = PerformanceProfiler.now();
         VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
 
         vkCmdEndRenderPass(commandBuffer);
+
+        PerformanceProfiler.endGpuFrame(commandBuffer, currentFrame);
 
         int result = vkEndCommandBuffer(commandBuffer);
         if (result != VK_SUCCESS) {
@@ -367,6 +554,8 @@ public class Drawer {
         this.vertexBuffers[currentFrame].reset();
         this.uniformBuffers.reset();
         Vulkan.getStagingBuffer(currentFrame).reset();
+
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.endRenderPassNs += PerformanceProfiler.now() - tEnd;
     }
 
     private void allocateCommandBuffers() {
@@ -453,6 +642,7 @@ public class Drawer {
     public static int getCurrentFrame() { return currentFrame; }
 
     private void drawFrame() {
+        final long tDraw = PerformanceProfiler.now();
         try (MemoryStack stack = stackPush()) {
 
             VkSubmitInfo submitInfo = VkSubmitInfo.callocStack(stack);
@@ -490,6 +680,11 @@ public class Drawer {
 
             currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
         }
+
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.drawFrameTotalNs += PerformanceProfiler.now() - tDraw;
+            PerformanceProfiler.endFrame();
+        }
     }
 
     private void recreateSwapChain() {
@@ -510,6 +705,8 @@ public class Drawer {
         commandBuffers.forEach(commandBuffer -> vkResetCommandBuffer(commandBuffer, 0));
 
         createSyncObjects();
+
+        PerformanceProfiler.initGpuTimers(MAX_FRAMES_IN_FLIGHT);
 
         Vulkan.recreateSwapChain();
         currentFrame = 0;
@@ -555,128 +752,304 @@ public class Drawer {
         uploadBindAndDraw(boundPipeline, vertexBuffer, indexBuffer, indexCount);
     }
 
+
     /**
-     * Draw from a persistent VBO with CPU-side face direction culling (getMask).
-     * NO per-frame vertex copy — data lives in the persistent VBO from chunk compile time.
-     * Only visible face directions are drawn, skipping backfacing groups entirely.
+     * Batched chunk draw. Appends one indirect command and returns without touching the command
+     * buffer; the whole layer is emitted by {@link #flushTerrainBatch()}.
      */
-    public void drawPersistentFaceCulled(VertexBuffer persistentVB, int drawMode, VertexFormat vertexFormat,
-                                         int totalVertexCount, int[] dirStartQuad, int[] dirQuadCount, int faceMask) {
+    public void drawChunkBatched(ChunkArena.Slot slot, int vertexCount, VertexFormat vertexFormat,
+                                 float offsetX, float offsetY, float offsetZ) {
         assertCommandBufferState();
-        if (totalVertexCount <= 0) return;
-        if (drawMode != 7) {
-            drawPersistent(persistentVB, totalVertexCount, drawMode, vertexFormat);
-            return;
-        }
+        if (vertexCount <= 0) return;
 
-        quadsIndexBuffer.checkCapacity(totalVertexCount);
+        Pipeline pipeline = currentBoundPipeline;
+        if (pipeline == null) throw new RuntimeException("No pipeline bound");
 
-        Pipeline boundPipeline = currentBoundPipeline;
-        if (boundPipeline == null) throw new RuntimeException("No pipeline bound");
-        trackPipeline(boundPipeline);
-        bindPipeline(boundPipeline);
-
-        VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
-
-        // Upload UBOs + bind descriptor set (once for all direction groups)
-        List<UBO> ubos = boundPipeline.getUBOs();
-        int uboCount = ubos.size();
-        for (int i = 0; i < uboCount; i++) {
-            int dynamicOffset = uniformBuffers.getUsedBytes();
-            drawDynOffsets.put(i, dynamicOffset);
-            UBO ubo = ubos.get(i);
-            ubo.update();
-            uniformBuffers.uploadUBO(ubo.getBuffer(), dynamicOffset, imageIndex);
-        }
-        long descriptorSet = boundPipeline.getOrCreateDescriptorSet(imageIndex, uniformBuffers);
-        drawDS.put(0, descriptorSet);
-        IntBuffer pDynOffsets = null;
-        if (uboCount > 0) {
-            drawDynOffsets.limit(uboCount);
-            pDynOffsets = drawDynOffsets;
-        }
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                boundPipeline.getLayout(), 0, drawDS, pDynOffsets);
-        if (uboCount > 0) {
-            drawDynOffsets.limit(drawDynOffsets.capacity());
-        }
-
-        // Bind persistent VBO directly (no per-frame copy!)
-        long vbId = persistentVB.getId();
-        long vbOffset = 0; // persistent VBO starts at 0
-        if (vbId != lastBoundVB || vbOffset != lastBoundVBOffset) {
-            drawVBId.put(0, vbId);
-            drawVBOffset.put(0, vbOffset);
-            vkCmdBindVertexBuffers(commandBuffer, 0, drawVBId, drawVBOffset);
-            lastBoundVB = vbId;
-            lastBoundVBOffset = vbOffset;
-        }
-
-        // Bind index buffer
+        quadsIndexBuffer.checkCapacity(vertexCount);
         IndexBuffer ib = quadsIndexBuffer.getIndexBuffer();
-        long ibId = ib.getId();
-        if (ibId != lastBoundIB) {
-            vkCmdBindIndexBuffer(commandBuffer, ibId, ib.getOffset(), VK_INDEX_TYPE_UINT16);
-            lastBoundIB = ibId;
-        }
 
-        // Draw visible direction groups — merge contiguous groups into single draw calls
-        // to minimize vkCmdDrawIndexed calls (from up to 7 down to 1-3 typically)
-        int mergedStartQuad = -1;
-        int mergedQuadCount = 0;
-        for (int d = 0; d < 7; d++) {
-            boolean visible = (faceMask & (1 << d)) != 0 && dirQuadCount[d] > 0;
-            if (visible) {
-                if (mergedStartQuad < 0) {
-                    // Start new merged range
-                    mergedStartQuad = dirStartQuad[d];
-                    mergedQuadCount = dirQuadCount[d];
-                } else if (dirStartQuad[d] == mergedStartQuad + mergedQuadCount) {
-                    // Contiguous — extend merged range
-                    mergedQuadCount += dirQuadCount[d];
-                } else {
-                    // Gap — flush previous merged range
-                    vkCmdDrawIndexed(commandBuffer, mergedQuadCount * 6, 1, 0, mergedStartQuad * 4, 0);
-                    mergedStartQuad = dirStartQuad[d];
-                    mergedQuadCount = dirQuadCount[d];
-                }
-            }
+        if (!appendToBatch(pipeline, slot.arena, ib, vertexCount / 4 * 6, 0, slot.baseVertex,
+                offsetX, offsetY, offsetZ)) {
+            drawArenaDirect(pipeline, slot.arena, ib, vertexCount / 4 * 6, slot.baseVertex);
         }
-        // Flush last merged range
-        if (mergedQuadCount > 0) {
-            vkCmdDrawIndexed(commandBuffer, mergedQuadCount * 6, 1, 0, mergedStartQuad * 4, 0);
-        }
-
         currentIndex++;
     }
 
-    public void uploadAndBindUBOs(Pipeline pipeline) {
+    /**
+     * Draws one chunk straight out of the arena, no batching. Used when the batch cannot take
+     * the draw (frame command storage exhausted) and when the caller is outside a world render
+     * pass, where the offset rides in the push constant instead of the instance binding.
+     */
+    public void drawChunkFromArena(ChunkArena.Slot slot, int vertexCount) {
+        assertCommandBufferState();
+        if (vertexCount <= 0) return;
+        flushTerrainBatch();
+
+        Pipeline pipeline = currentBoundPipeline;
+        if (pipeline == null) throw new RuntimeException("No pipeline bound");
+
+        quadsIndexBuffer.checkCapacity(vertexCount);
+        drawArenaDirect(pipeline, slot.arena, quadsIndexBuffer.getIndexBuffer(),
+                vertexCount / 4 * 6, slot.baseVertex);
+        currentIndex++;
+    }
+
+    private void drawArenaDirect(Pipeline pipeline, ChunkArena arena, IndexBuffer ib,
+                                 int indexCount, int baseVertex) {
+        if (indexCount <= 0) return;
         VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
 
-        // Upload UBOs and collect dynamic offsets
-        List<UBO> ubos = pipeline.getUBOs();
-        int uboCount = ubos.size();
-        for (int i = 0; i < uboCount; i++) {
-            int dynamicOffset = uniformBuffers.getUsedBytes();
-            drawDynOffsets.put(i, dynamicOffset);
-            UBO ubo = ubos.get(i);
-            ubo.update();
-            uniformBuffers.uploadUBO(ubo.getBuffer(), dynamicOffset, imageIndex);
+        bindPipeline(pipeline);
+        bindUniformsAndDescriptors(pipeline);
+        pushChunkOffsetIfNeeded(pipeline, commandBuffer);
+        bindZeroInstanceBuffer(pipeline, commandBuffer);
+
+        long arenaId = arena.getBuffer().getId();
+        if (arenaId != lastBoundVB || lastBoundVBOffset != 0) {
+            drawVBId.put(0, arenaId);
+            drawVBOffset.put(0, 0L);
+            vkCmdBindVertexBuffers(commandBuffer, 0, drawVBId, drawVBOffset);
+            lastBoundVB = arenaId;
+            lastBoundVBOffset = 0;
         }
 
-        long descriptorSet = pipeline.getOrCreateDescriptorSet(imageIndex, uniformBuffers);
+        if (ib.getId() != lastBoundIB) {
+            vkCmdBindIndexBuffer(commandBuffer, ib.getId(), ib.getOffset(), VK_INDEX_TYPE_UINT16);
+            lastBoundIB = ib.getId();
+        }
 
+        vkCmdDrawIndexed(commandBuffer, indexCount, 1, 0, baseVertex, 0);
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.drawCallCount++;
+    }
+
+    /** True when this draw can join the batched terrain pass. */
+    public boolean isBatchingAvailable() {
+        return indirectBuffers != null;
+    }
+
+    /**
+     * Appends one chunk to the terrain batch. Returns false when it cannot be batched (batch
+     * full, different arena/pipeline/index buffer), in which case the caller draws directly.
+     *
+     * <p>The batch is flushed lazily -- on a state change, on any non-batched draw, and at the
+     * end of the render pass -- so an entire render layer normally collapses into a single
+     * vkCmdDrawIndexedIndirect.
+     */
+    private boolean appendToBatch(Pipeline pipeline, ChunkArena arena, IndexBuffer indexBuffer,
+                                  int indexCount, int firstIndex, int baseVertex,
+                                  float offsetX, float offsetY, float offsetZ) {
+        if (indirectBuffers == null || indexCount <= 0) return false;
+
+        // The pipeline handle encodes blend/depth/colour-mask state, so comparing handles also
+        // catches a state change mid-layer.
+        cachedPipelineState.update(currentBlendState, VRenderSystem.getDepthState(),
+                currentLogicOpState, VRenderSystem.getColorMask());
+        long handle = pipeline.getHandle(cachedPipelineState);
+        VulkanImage boundTex = VTextureSelector.getBoundTexture();
+        VulkanImage lightTex = VTextureSelector.getLightTexture();
+
+        if (mdiCmdCount > 0
+                && (arena != mdiArena || pipeline != mdiPipeline || handle != mdiPipelineHandle
+                    || boundTex != mdiBoundTex || lightTex != mdiLightTex
+                    || indexBuffer.getId() != mdiIndexBuffer || indexBuffer.getOffset() != mdiIndexOffset)) {
+            flushTerrainBatch();
+        }
+
+        if (mdiFrameCursor >= MAX_INDIRECT_CMDS) {
+            // Frame's command storage exhausted; the caller falls back to a direct draw.
+            return false;
+        }
+
+        if (mdiCmdCount == 0) {
+            mdiBatchBase = mdiFrameCursor;
+            mdiArena = arena;
+            mdiPipeline = pipeline;
+            mdiPipelineHandle = handle;
+            mdiBoundTex = boundTex;
+            mdiLightTex = lightTex;
+            mdiIndexBuffer = indexBuffer.getId();
+            mdiIndexOffset = indexBuffer.getOffset();
+            snapshotUbos(pipeline);
+        }
+
+        int i = mdiFrameCursor;
+
+        ByteBuffer cmds = indirectBuffers[currentFrame].map();
+        int base = i * INDIRECT_CMD_SIZE;
+        cmds.putInt(base, indexCount);      // indexCount
+        cmds.putInt(base + 4, 1);           // instanceCount
+        cmds.putInt(base + 8, firstIndex);  // firstIndex
+        cmds.putInt(base + 12, baseVertex); // vertexOffset
+        cmds.putInt(base + 16, i - mdiBatchBase); // firstInstance, relative to this batch's slice
+
+        ByteBuffer inst = instanceBuffers[currentFrame].map();
+        int ibase = i * Pipeline.CHUNK_OFFSET_STRIDE;
+        inst.putFloat(ibase, offsetX);
+        inst.putFloat(ibase + 4, offsetY);
+        inst.putFloat(ibase + 8, offsetZ);
+        inst.putFloat(ibase + 12, 0.0f);
+
+        mdiCmdCount++;
+        mdiFrameCursor++;
+        return true;
+    }
+
+    /** Freezes the pipeline's current UBO contents for later replay by the flush. */
+    private void snapshotUbos(Pipeline pipeline) {
+        List<UBO> ubos = pipeline.getUBOs();
+        mdiUboCount = Math.min(ubos.size(), mdiUboOffsets.length);
+
+        int total = 0;
+        for (int i = 0; i < mdiUboCount; i++) {
+            UBO ubo = ubos.get(i);
+            ubo.update();
+            mdiUboOffsets[i] = total;
+            mdiUboSizes[i] = ubo.getBuffer().remaining();
+            total += mdiUboSizes[i];
+        }
+
+        if (mdiUboSnapshot == null || mdiUboSnapshot.capacity() < total) {
+            if (mdiUboSnapshot != null) MemoryUtil.memFree(mdiUboSnapshot);
+            mdiUboSnapshot = MemoryUtil.memAlloc(Math.max(total, 256));
+        }
+
+        for (int i = 0; i < mdiUboCount; i++) {
+            ByteBuffer src = ubos.get(i).getBuffer();
+            int srcPos = src.position();
+            for (int j = 0; j < mdiUboSizes[i]; j++) {
+                mdiUboSnapshot.put(mdiUboOffsets[i] + j, src.get(srcPos + j));
+            }
+        }
+    }
+
+    /** Emits the accumulated terrain batch as a single indirect multi-draw. */
+    public void flushTerrainBatch() {
+        if (mdiCmdCount == 0) return;
+
+        int count = mdiCmdCount;
+        Pipeline pipeline = mdiPipeline;
+        ChunkArena arena = mdiArena;
+        long handle = mdiPipelineHandle;
+
+        // Reset first: the binds below must not recurse back into a flush.
+        mdiCmdCount = 0;
+        mdiArena = null;
+        mdiPipeline = null;
+
+        VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
+
+        // Restore the texture bindings this batch was recorded against; whoever triggered the
+        // flush may already have bound theirs.
+        VulkanImage callerTex = VTextureSelector.getBoundTexture();
+        VulkanImage callerLight = VTextureSelector.getLightTexture();
+        VTextureSelector.bindTexture(mdiBoundTex);
+        VTextureSelector.setLightTexture(mdiLightTex);
+
+        // Likewise the bound pipeline. Callers select their pipeline *before* calling into a
+        // draw method, and the draw method flushes on entry -- so clobbering this leaves the
+        // caller's geometry to be drawn with the terrain pipeline: wrong attribute layout, wrong
+        // samplers, garbage texture coordinates.
+        Pipeline callerPipeline = currentBoundPipeline;
+
+        setBoundPipeline(pipeline);
+        // Bind the exact handle captured at batch time rather than re-deriving it from the
+        // current blend/depth state, which may have moved on.
+        if (handle != lastBoundPipelineId || pipeline != lastBoundPipelineHandle) {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
+            trackPipeline(pipeline);
+            lastBoundPipelineHandle = pipeline;
+            lastBoundPipelineId = handle;
+        }
+        // Replay the frozen UBO bytes rather than calling ubo.update(), which would pick up
+        // whatever state the caller that triggered this flush has installed.
+        for (int i = 0; i < mdiUboCount; i++) {
+            int dynamicOffset = uniformBuffers.getUsedBytes();
+            drawDynOffsets.put(i, dynamicOffset);
+            mdiUboSnapshot.limit(mdiUboOffsets[i] + mdiUboSizes[i]).position(mdiUboOffsets[i]);
+            uniformBuffers.uploadUBO(mdiUboSnapshot, dynamicOffset, imageIndex);
+        }
+        mdiUboSnapshot.clear();
+
+        long descriptorSet = pipeline.getOrCreateDescriptorSet(imageIndex, uniformBuffers);
         drawDS.put(0, descriptorSet);
         IntBuffer pDynOffsets = null;
-        if (uboCount > 0) {
-            drawDynOffsets.limit(uboCount);
+        if (mdiUboCount > 0) {
+            drawDynOffsets.limit(mdiUboCount);
             pDynOffsets = drawDynOffsets;
         }
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                 pipeline.getLayout(), 0, drawDS, pDynOffsets);
-        if (uboCount > 0) {
+        if (mdiUboCount > 0) {
             drawDynOffsets.limit(drawDynOffsets.capacity());
         }
+        lastBoundDS = descriptorSet;
+
+        // The redundancy cache tracks what ubo.update() last produced; this upload bypassed it.
+        lastUboByteCount = -1;
+        lastUboPipeline = null;
+
+        // Zero the push constant: in the batched path the offset comes from the instance
+        // binding, and the two are summed in the shader.
+        VRenderSystem.clearChunkOffset();
+        pushChunkOffsetIfNeeded(pipeline, commandBuffer);
+
+        long arenaId = arena.getBuffer().getId();
+        drawVBId.put(0, arenaId);
+        drawVBOffset.put(0, 0L);
+        vkCmdBindVertexBuffers(commandBuffer, 0, drawVBId, drawVBOffset);
+        lastBoundVB = arenaId;
+        lastBoundVBOffset = 0;
+
+        drawVBId.put(0, instanceBuffers[currentFrame].getId());
+        drawVBOffset.put(0, (long) mdiBatchBase * Pipeline.CHUNK_OFFSET_STRIDE);
+        vkCmdBindVertexBuffers(commandBuffer, 1, drawVBId, drawVBOffset);
+
+        // Bind the live quad index buffer rather than the handle captured when the batch
+        // opened: checkCapacity() may have grown it mid-batch, retiring the old VkBuffer. The
+        // quad index pattern is position independent, so the grown buffer is a valid superset.
+        IndexBuffer ib = quadsIndexBuffer.getIndexBuffer();
+        vkCmdBindIndexBuffer(commandBuffer, ib.getId(), ib.getOffset(), VK_INDEX_TYPE_UINT16);
+        lastBoundIB = ib.getId();
+
+        vkCmdDrawIndexedIndirect(commandBuffer, indirectBuffers[currentFrame].getId(),
+                (long) mdiBatchBase * INDIRECT_CMD_SIZE, count, INDIRECT_CMD_SIZE);
+
+        VTextureSelector.bindTexture(callerTex);
+        VTextureSelector.setLightTexture(callerLight);
+        setBoundPipeline(callerPipeline);
+
+        if (PerformanceProfiler.ENABLED) {
+            indirectFlushCount++;
+            indirectCmdTotal += count;
+            PerformanceProfiler.drawCallCount++;
+        }
+    }
+
+    /**
+     * Binds the zero instance buffer at binding 1. Pipelines that declare the instanced chunk
+     * offset require binding 1 to be valid for every draw, batched or not.
+     */
+    private void bindZeroInstanceBuffer(Pipeline pipeline, VkCommandBuffer commandBuffer) {
+        if (zeroInstanceBuffer == null || !pipeline.hasInstancedChunkOffset()) return;
+        drawVBId.put(0, zeroInstanceBuffer.getId());
+        drawVBOffset.put(0, 0L);
+        vkCmdBindVertexBuffers(commandBuffer, 1, drawVBId, drawVBOffset);
+    }
+
+    public void uploadAndBindUBOs(Pipeline pipeline) {
+        bindUniformsAndDescriptors(pipeline);
+    }
+
+    /**
+     * Pushes the current ChunkOffset for pipelines that declare it. Terrain draws set a real
+     * offset via VRenderSystem.prepareChunkDraw(); everything else leaves it at (0,0,0), which
+     * reproduces the old "translation folded into MVP" behaviour exactly.
+     */
+    private void pushChunkOffsetIfNeeded(Pipeline pipeline, VkCommandBuffer commandBuffer) {
+        if (!pipeline.hasPushConstant()) return;
+        PushConstant pc = pipeline.getPushConstant();
+        pc.update();
+        vkCmdPushConstants(commandBuffer, pipeline.getLayout(), VK_SHADER_STAGE_VERTEX_BIT, 0, pc.getBuffer());
     }
 
     // Combined UBO upload + vertex/index bind + draw — zero per-draw allocation.
@@ -684,32 +1057,9 @@ public class Drawer {
     private void uploadBindAndDraw(Pipeline pipeline, VertexBuffer vertexBuffer, IndexBuffer indexBuffer, int indexCount) {
         VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
 
-        // Upload UBOs and collect dynamic offsets
-        List<UBO> ubos = pipeline.getUBOs();
-        int uboCount = ubos.size();
-        for (int i = 0; i < uboCount; i++) {
-            int dynamicOffset = uniformBuffers.getUsedBytes();
-            drawDynOffsets.put(i, dynamicOffset);
-            UBO ubo = ubos.get(i);
-            ubo.update();
-            uniformBuffers.uploadUBO(ubo.getBuffer(), dynamicOffset, imageIndex);
-        }
-
-        // Get or create descriptor set (cached per texture identity — 98% hit rate)
-        long descriptorSet = pipeline.getOrCreateDescriptorSet(imageIndex, uniformBuffers);
-
-        // Bind descriptor set with dynamic offsets
-        drawDS.put(0, descriptorSet);
-        IntBuffer pDynOffsets = null;
-        if (uboCount > 0) {
-            drawDynOffsets.limit(uboCount);
-            pDynOffsets = drawDynOffsets;
-        }
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                pipeline.getLayout(), 0, drawDS, pDynOffsets);
-        if (uboCount > 0) {
-            drawDynOffsets.limit(drawDynOffsets.capacity());
-        }
+        bindUniformsAndDescriptors(pipeline);
+        pushChunkOffsetIfNeeded(pipeline, commandBuffer);
+        bindZeroInstanceBuffer(pipeline, commandBuffer);
 
         // Skip redundant vertex buffer binds
         long vbId = vertexBuffer.getId();
@@ -730,9 +1080,11 @@ public class Drawer {
         }
 
         vkCmdDrawIndexed(commandBuffer, indexCount, 1, 0, 0, 0);
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.drawCallCount++;
     }
 
     public void drawIndexed(VertexBuffer vertexBuffer, IndexBuffer indexBuffer, int indexCount) {
+        flushTerrainBatch();
         try (MemoryStack stack = stackPush()) {
             VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
 
@@ -776,6 +1128,7 @@ public class Drawer {
 
     public static void clearAttachments(int v) {
         if (skipRendering) return;
+        if (INSTANCE != null) INSTANCE.flushTerrainBatch();
 
         VkCommandBuffer commandBuffer = commandBuffers.get(INSTANCE.imageIndex);
 

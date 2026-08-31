@@ -2,6 +2,9 @@ package net.vulkanmod.vulkan.memory;
 
 import java.nio.ByteBuffer;
 
+import net.vulkanmod.vulkan.Drawer;
+import net.vulkanmod.vulkan.Vulkan;
+
 import static net.vulkanmod.vulkan.Vulkan.copyStagingtoLocalBuffer;
 import static net.vulkanmod.vulkan.memory.MemoryManager.*;
 import static org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
@@ -63,5 +66,29 @@ public class VertexBuffer extends Buffer {
     }
 
     public long getOffset() { return  offset; }
+
+    /**
+     * Uploads {@code data} at an arbitrary byte offset. Needed by the chunk arena, where many
+     * meshes share one buffer; {@link #uploadWholeBuffer} always writes at 0.
+     */
+    public void uploadAt(long dstOffset, ByteBuffer data) {
+        int size = data.remaining();
+        if (size == 0) return;
+        if (dstOffset + size > this.bufferSize) {
+            throw new IllegalArgumentException("Upload of " + size + " bytes at " + dstOffset
+                    + " exceeds buffer size " + this.bufferSize);
+        }
+
+        StagingBuffer stagingBuffer = Vulkan.getStagingBuffer(Drawer.getCurrentFrame());
+        stagingBuffer.copyBuffer(size, data);
+        Vulkan.copyStagingtoLocalBuffer(stagingBuffer.getBufferId(), stagingBuffer.getOffset(),
+                this.id, dstOffset, size);
+    }
+
+    /** Copies the first {@code size} bytes of {@code src} into this buffer at offset 0. */
+    public void copyFrom(VertexBuffer src, long size) {
+        if (size <= 0) return;
+        Vulkan.copyStagingtoLocalBuffer(src.getId(), 0L, this.id, 0L, size);
+    }
 
 }

@@ -175,6 +175,9 @@ public class VulkanImage {
         }
     }
 
+    public int getWidth() { return width; }
+    public int getHeight() { return height; }
+
     public boolean isLinearHostVisible() { return linearHostVisible; }
     public int getImageLayout() { return linearHostVisible ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; }
     public int getRowPitch() { return rowPitch; }
@@ -355,8 +358,7 @@ public class VulkanImage {
         copyBufferToImageAsync(stagingBuffer.getBufferId(), id, mipLevel, width, height, xOffset, yOffset,
                 (int) (stagingBuffer.getOffset() + (unpackRowLength * unpackSkipRows + unpackSkipPixels) * 4), unpackRowLength, height);
 
-        long fence = TransferQueue.endIfNeeded(commandBuffer);
-        if (fence != -1) Synchronization.addFence(fence);
+        Synchronization.addFence(TransferQueue.endIfNeeded(commandBuffer));
     }
 
     public static void downloadTexture(int width, int height, int formatSize, ByteBuffer buffer, long image) {
@@ -429,9 +431,10 @@ public class VulkanImage {
         if (linearHostVisible) return;
         if (this.currentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
 
-        // Use existing recording session if available (batched), otherwise standalone
+        // Use existing recording session if available (batched), otherwise standalone.
+        // NB: getCommandBuffer() has a side effect (it starts a new buffer when no batch is
+        // open), so it must be called exactly once here.
         TransferQueue.CommandBuffer commandBuffer = TransferQueue.getCommandBuffer();
-        boolean needEndCommands = (commandBuffer != TransferQueue.getCommandBuffer()); // standalone
 
         try(MemoryStack stack = stackPush()) {
 
@@ -461,8 +464,7 @@ public class VulkanImage {
                     barrier);
         }
 
-        long fence = TransferQueue.endIfNeeded(commandBuffer);
-        if (fence != -1) Synchronization.addFence(fence);
+        Synchronization.addFence(TransferQueue.endIfNeeded(commandBuffer));
 
         this.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }

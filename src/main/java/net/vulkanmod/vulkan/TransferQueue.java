@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan;
 
+import net.vulkanmod.vulkan.util.VUtil;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
@@ -13,7 +14,11 @@ import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
 
 public class TransferQueue {
-    private static final VkDevice device = Vulkan.getDevice();
+    /**
+     * Resolved lazily: this class must not capture the device at class-load time,
+     * since it may be loaded before {@link Vulkan#initVulkan} has created it.
+     */
+    private static VkDevice device;
 
     private static long commandPool;
     private static final List<CommandBuffer> commandBuffers = new ArrayList<>();
@@ -22,8 +27,15 @@ public class TransferQueue {
 
     private static CommandBuffer currentCmdBuffer;
 
-    static {
-        createCommandPool();
+    private static VkDevice device() {
+        VkDevice d = device;
+        if (d == null) {
+            d = Vulkan.getDevice();
+            if (d == null) throw new IllegalStateException("TransferQueue used before the Vulkan device was created");
+            device = d;
+            createCommandPool();
+        }
+        return d;
     }
 
     private static void createCommandPool() {
@@ -37,7 +49,7 @@ public class TransferQueue {
             poolInfo.queueFamilyIndex(queueFamilyIndices.graphicsFamily);
             poolInfo.flags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
 
-            LongBuffer pCommandPool = stack.mallocLong(1);
+            LongBuffer pCommandPool = stack.callocLong(1);
 
             if (vkCreateCommandPool(device, poolInfo, null, pCommandPool) != VK_SUCCESS) {
                 throw new RuntimeException("Failed to create command pool");
@@ -53,8 +65,13 @@ public class TransferQueue {
 
     public static void endRecording() {
         long fence = endCommands(currentCmdBuffer);
-        Synchronization.addFence(fence);
         currentCmdBuffer = null;
+        Synchronization.addFence(fence);
+    }
+
+    /** True while a batched recording session started by {@link #startRecording()} is open. */
+    public static boolean hasRecording() {
+        return currentCmdBuffer != null;
     }
 
     public static CommandBuffer getCommandBuffer() {
@@ -67,51 +84,58 @@ public class TransferQueue {
 
     public static long endIfNeeded(CommandBuffer commandBuffer) {
         if (currentCmdBuffer != null) {
-            return -1;
+            return VK_NULL_HANDLE;
         } else {
             return endCommands(commandBuffer);
         }
     }
 
     public synchronized static CommandBuffer beginCommands() {
+        VkDevice device = device();
 
         try(MemoryStack stack = stackPush()) {
-            final int size = 1;
-
-            CommandBuffer commandBuffer = new CommandBuffer();
 
             if(current >= commandBuffers.size()) {
+                CommandBuffer commandBuffer = new CommandBuffer();
 
                 VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.callocStack(stack);
                 allocInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
                 allocInfo.level(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
                 allocInfo.commandPool(commandPool);
-                allocInfo.commandBufferCount(size);
+                allocInfo.commandBufferCount(1);
 
-                PointerBuffer pCommandBuffer = stack.mallocPointer(size);
-                vkAllocateCommandBuffers(device, allocInfo, pCommandBuffer);
-
-                for(int i = 0; i < size; ++i) {
-                    commandBuffer.handle = new VkCommandBuffer(pCommandBuffer.get(i), device);
-                    commandBuffers.add(commandBuffer);
+                // calloc, not malloc: on failure the driver leaves the output untouched and a
+                // stale stack value would be used as a live Vulkan handle (native crash).
+                PointerBuffer pCommandBuffer = stack.callocPointer(1);
+                int result = vkAllocateCommandBuffers(device, allocInfo, pCommandBuffer);
+                if (result != VK_SUCCESS || pCommandBuffer.get(0) == VK_NULL_HANDLE) {
+                    throw new RuntimeException("Failed to allocate transfer command buffer: " + result);
                 }
-
 
                 VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.callocStack(stack);
                 fenceInfo.sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
                 fenceInfo.flags(VK_FENCE_CREATE_SIGNALED_BIT);
 
-                LongBuffer pFence = stack.mallocLong(size);
-                vkCreateFence(device, fenceInfo, null, pFence);
-
-                for(int i = 0; i < size; ++i) {
-                    fences.add(pFence.get(0));
-                    commandBuffer.fence = pFence.get(0);
+                LongBuffer pFence = stack.callocLong(1);
+                result = vkCreateFence(device, fenceInfo, null, pFence);
+                if (result != VK_SUCCESS || pFence.get(0) == VK_NULL_HANDLE) {
+                    vkFreeCommandBuffers(device, commandPool, pCommandBuffer);
+                    throw new RuntimeException("Failed to create transfer fence: " + result);
                 }
 
+                commandBuffer.handle = new VkCommandBuffer(pCommandBuffer.get(0), device);
+                commandBuffer.fence = pFence.get(0);
+
+                fences.add(commandBuffer.fence);
+                commandBuffers.add(commandBuffer);
             }
 
-            commandBuffer = commandBuffers.get(current);
+            CommandBuffer commandBuffer = commandBuffers.get(current);
+
+            // The buffer may still be in flight from an earlier frame; re-recording it before the
+            // GPU is done is undefined behaviour. Freshly created fences are signaled, so this is
+            // a no-op for new buffers.
+            vkWaitForFences(device, commandBuffer.fence, true, VUtil.UINT64_MAX);
 
             VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.callocStack(stack);
             beginInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -126,22 +150,28 @@ public class TransferQueue {
     }
 
     public synchronized static long endCommands(CommandBuffer commandBuffer) {
+        if (commandBuffer == null) return VK_NULL_HANDLE;
+
+        VkDevice device = device();
 
         try(MemoryStack stack = stackPush()) {
             long fence = commandBuffer.fence;
 
             vkEndCommandBuffer(commandBuffer.handle);
 
-            vkResetFences(device, commandBuffer.fence);
+            vkResetFences(device, fence);
 
             VkSubmitInfo.Buffer submitInfo = VkSubmitInfo.callocStack(1, stack);
             submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             submitInfo.pCommandBuffers(stack.pointers(commandBuffer.handle));
 
-            vkQueueSubmit(Vulkan.getGraphicsQueue(), submitInfo, fence);
-            //vkQueueWaitIdle(graphicsQueue);
+            int result = vkQueueSubmit(Vulkan.getGraphicsQueue(), submitInfo, fence);
+            if (result != VK_SUCCESS) {
+                // Nothing will ever signal the fence — never hand it out to be waited on.
+                vkResetFences(device, fence);
+                throw new RuntimeException("Failed to submit transfer command buffer: " + result);
+            }
 
-            //vkFreeCommandBuffers(device, commandPool, commandBuffer);
             return fence;
         }
     }
@@ -151,7 +181,7 @@ public class TransferQueue {
     }
 
     public void resetCommandPool() {
-        vkResetCommandPool(device, commandPool, 0);
+        vkResetCommandPool(device(), commandPool, 0);
     }
 
     public static void resetCurrent() {
@@ -159,9 +189,14 @@ public class TransferQueue {
     }
 
     public static void cleanUp() {
+        if (device == null) return;
         for(long fence : fences) {
             vkDestroyFence(device, fence, null);
         }
+        fences.clear();
+        commandBuffers.clear();
+        current = 0;
+        currentCmdBuffer = null;
     }
 
     public static class CommandBuffer {

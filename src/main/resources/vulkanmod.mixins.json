@@ -3,8 +3,7 @@
   "minVersion": "0.8",
   "package": "net.vulkanmod.mixin",
   "compatibilityLevel": "JAVA_8",
-  "mixins": [
-  ],
+  "mixins": [],
   "client": [
     "render.BufferBuilderMixin",
     "render.MinecraftClientMixin",
@@ -13,6 +12,7 @@
     "render.FramebufferMixin",
     "render.GlStateManagerMixin",
     "render.VertexBufferMixin",
+    "render.TextureUploadMixin",
     "render.TextRendererMixin",
     "render.GameOptionsMixin",
     "render.ModelPartMixin",
@@ -27,7 +27,8 @@
     "perf.NoHitDelayMixin",
     "perf.ShadowLodMixin",
     "perf.SprintFixMixin",
-    "network.ClientConnectionMixin"
+    "network.ClientConnectionMixin",
+    "perf.BlockModelRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1

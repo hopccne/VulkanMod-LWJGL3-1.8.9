@@ -189,6 +189,14 @@ public class Vulkan {
 
     private static StagingBuffer[] stagingBuffers;
 
+    private static boolean multiDrawIndirectSupported = false;
+    private static boolean drawIndirectFirstInstanceSupported = false;
+
+    /** True when the device can execute a batched terrain pass as one indirect multi-draw. */
+    public static boolean supportsIndirectTerrain() {
+        return multiDrawIndirectSupported && drawIndirectFirstInstanceSupported;
+    }
+
     public static void initVulkan(long window) {
         createInstance();
         setupDebugMessenger();
@@ -248,6 +256,7 @@ public class Vulkan {
         vkDestroyCommandPool(device, commandPool, null);
         vkDestroyCommandPool(device, TransferQueue.getCommandPool(), null);
 
+        PerformanceProfiler.cleanUpGpuTimers();
         TransferQueue.cleanUp();
 
         vkDestroyDevice(device, null);
@@ -434,6 +443,13 @@ public class Vulkan {
             deviceFeatures.samplerAnisotropy(true);
             if (availableFeatures.multiDrawIndirect()) {
                 deviceFeatures.multiDrawIndirect(true);
+                multiDrawIndirectSupported = true;
+            }
+            // Needed to address a per-chunk instanced attribute from an indirect command:
+            // without it firstInstance must be 0 in every indirect draw.
+            if (availableFeatures.drawIndirectFirstInstance()) {
+                deviceFeatures.drawIndirectFirstInstance(true);
+                drawIndirectFirstInstanceSupported = true;
             }
 
             VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.callocStack(stack);
@@ -632,6 +648,9 @@ public class Vulkan {
             depthAttachment.format(findDepthFormat());
             depthAttachment.samples(VK_SAMPLE_COUNT_1_BIT);
             depthAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
+            // NOTE: depth is discarded at the end of the pass. A hierarchical-Z occlusion pass
+            // would need this changed to VK_ATTACHMENT_STORE_OP_STORE, plus VK_IMAGE_USAGE_SAMPLED_BIT
+            // on the depth image and explicit layout transitions around the compute pass.
             depthAttachment.storeOp(VK_ATTACHMENT_STORE_OP_DONT_CARE);
             depthAttachment.stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE);
             depthAttachment.stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE);
@@ -910,7 +929,7 @@ public class Vulkan {
             vkCmdCopyBuffer(commandBuffer.getHandle(), srcBuffer, dstBuffer, copyRegion);
 
             long fence = TransferQueue.endCommands(commandBuffer);
-            if(fence != -1) Synchronization.addFence(fence);
+            Synchronization.addFence(fence);
         }
     }
 
@@ -923,16 +942,24 @@ public class Vulkan {
             allocInfo.commandPool(commandPool);
             allocInfo.commandBufferCount(1);
 
-            PointerBuffer pCommandBuffer = stack.mallocPointer(1);
-            vkAllocateCommandBuffers(device, allocInfo, pCommandBuffer);
+            // calloc, not malloc: on failure the driver leaves the output untouched and the
+            // stale stack value would be used as a live Vulkan handle (native crash).
+            PointerBuffer pCommandBuffer = stack.callocPointer(1);
+            int result = vkAllocateCommandBuffers(device, allocInfo, pCommandBuffer);
+            if (result != VK_SUCCESS || pCommandBuffer.get(0) == VK_NULL_HANDLE) {
+                throw new RuntimeException("Failed to allocate the immediate command buffer: " + result);
+            }
             immediateCmdBuffer = new VkCommandBuffer(pCommandBuffer.get(0), device);
 
             VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.callocStack(stack);
             fenceInfo.sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
             fenceInfo.flags(VK_FENCE_CREATE_SIGNALED_BIT);
 
-            LongBuffer pFence = stack.mallocLong(1);
-            vkCreateFence(device, fenceInfo, null, pFence);
+            LongBuffer pFence = stack.callocLong(1);
+            result = vkCreateFence(device, fenceInfo, null, pFence);
+            if (result != VK_SUCCESS || pFence.get(0) == VK_NULL_HANDLE) {
+                throw new RuntimeException("Failed to create the immediate fence: " + result);
+            }
             vkResetFences(device,  pFence.get(0));
 
             immediateFence = pFence.get(0);
@@ -957,7 +984,12 @@ public class Vulkan {
             submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             submitInfo.pCommandBuffers(stack.pointers(immediateCmdBuffer));
 
-            vkQueueSubmit(graphicsQueue, submitInfo, immediateFence);
+            int result = vkQueueSubmit(graphicsQueue, submitInfo, immediateFence);
+            if (result != VK_SUCCESS) {
+                // Nothing would ever signal the fence: waiting on it would hang the client thread.
+                vkResetCommandBuffer(immediateCmdBuffer, 0);
+                throw new RuntimeException("Failed to submit the immediate command buffer: " + result);
+            }
 
             vkWaitForFences(device, immediateFence, true, VUtil.UINT64_MAX);
             vkResetFences(device, immediateFence);

@@ -184,6 +184,78 @@ public class VRenderSystem {
     // after syncModelViewFromGL, before any chunk draws happen.
     public static void saveCameraModelView() {
         currentModelView.invertAffine(cameraModelViewInv);
+
+        // Also bake the camera-only MVP (P * V, with the GL->Vulkan depth remap). Every chunk
+        // in the frame shares this matrix: what distinguishes them is only a translation, which
+        // now travels as a push constant instead of being folded into a per-chunk MVP. That is
+        // what lets the whole terrain pass reuse a single UBO slot and a single descriptor set.
+        currentProjection.mul(currentModelView, cameraMvpTemp);
+        cameraMvpTemp.m02(0.5f * cameraMvpTemp.m02() + 0.5f * cameraMvpTemp.m03());
+        cameraMvpTemp.m12(0.5f * cameraMvpTemp.m12() + 0.5f * cameraMvpTemp.m13());
+        cameraMvpTemp.m22(0.5f * cameraMvpTemp.m22() + 0.5f * cameraMvpTemp.m23());
+        cameraMvpTemp.m32(0.5f * cameraMvpTemp.m32() + 0.5f * cameraMvpTemp.m33());
+        cameraMvpValid = true;
+    }
+
+    private static final Matrix4f cameraMvpTemp = new Matrix4f();
+    private static boolean cameraMvpValid = false;
+
+    public static boolean isCameraMvpValid() { return cameraMvpValid; }
+
+    public static void invalidateCameraMvp() { cameraMvpValid = false; }
+
+    /**
+     * Chunk draw setup for the push-constant path.
+     *
+     * <p>Reads the chunk's modelview from GL (still necessary -- see the note in
+     * VertexBufferMixin about the software matrix stack), but instead of turning it into a
+     * per-chunk MVP it extracts just the translation and publishes it as ChunkOffset, leaving
+     * MVP as the camera matrix shared by every chunk.
+     *
+     * @return false when the camera MVP is not available yet, in which case the caller must
+     *         fall back to the per-chunk MVP path.
+     */
+    public static boolean prepareChunkDraw() {
+        if (!cameraMvpValid) return false;
+
+        glMatrixReadBuf.clear();
+        GL11.glGetFloatv(0x0BA6, glMatrixReadBuf); // GL_MODELVIEW_MATRIX
+        currentModelView.set(glMatrixReadBuf);
+
+        // inv(V_cam) * M_chunk == T(chunkOffset), so column 3 is the offset.
+        cameraModelViewInv.mul(currentModelView, chunkOffsetTemp);
+
+        chunkOffX = chunkOffsetTemp.m30();
+        chunkOffY = chunkOffsetTemp.m31();
+        chunkOffZ = chunkOffsetTemp.m32();
+
+        ChunkOffset.putFloat(0, chunkOffX);
+        ChunkOffset.putFloat(4, chunkOffY);
+        ChunkOffset.putFloat(8, chunkOffZ);
+        ChunkOffset.position(0);
+
+        cameraMvpTemp.get(mvpFB);
+        // Leave the dirty flag set: MVP currently holds the camera matrix, so anything that
+        // later asks for a full MVP must recompute rather than trust what is in there.
+        mvpDirty = true;
+        return true;
+    }
+
+    private static float chunkOffX, chunkOffY, chunkOffZ;
+
+    // The offset of the chunk most recently prepared, for the batched path which needs the raw
+    // floats rather than the push-constant buffer.
+    public static float getChunkOffsetX() { return chunkOffX; }
+    public static float getChunkOffsetY() { return chunkOffY; }
+    public static float getChunkOffsetZ() { return chunkOffZ; }
+
+    /** Resets ChunkOffset to zero for every draw that is not a terrain chunk. */
+    public static void clearChunkOffset() {
+        chunkOffX = chunkOffY = chunkOffZ = 0.0f;
+        ChunkOffset.putFloat(0, 0.0f);
+        ChunkOffset.putFloat(4, 0.0f);
+        ChunkOffset.putFloat(8, 0.0f);
+        ChunkOffset.position(0);
     }
 
     // Camera eye world position — extracted from inv(V_cam) column 3.
@@ -196,11 +268,11 @@ public class VRenderSystem {
     // inv(cam_mv) * chunk_mv = T(chunkOffset), so column 3 = offset.
     // Returns the camera position in chunk-local space (negated offset).
     public static float[] getChunkCameraOffset() {
-        cameraModelViewInv.mul(currentModelView, chunkOffsetTemp);
-        // offset = chunk_world - cam_world, camera in chunk local = -offset
-        chunkOffsetOut[0] = -chunkOffsetTemp.m30();
-        chunkOffsetOut[1] = -chunkOffsetTemp.m31();
-        chunkOffsetOut[2] = -chunkOffsetTemp.m32();
+        // prepareChunkDraw() already produced this product for the push constant; the camera in
+        // chunk-local space is just its negation.
+        chunkOffsetOut[0] = -chunkOffX;
+        chunkOffsetOut[1] = -chunkOffY;
+        chunkOffsetOut[2] = -chunkOffZ;
         return chunkOffsetOut;
     }
 
@@ -227,28 +299,38 @@ public class VRenderSystem {
     }
 
     // Pre-allocated matrix pools to avoid GC pressure in push/pop
-    private static final Matrix4f[] mvPoolArr = new Matrix4f[32];
+    // Grown on demand rather than fixed size. A fixed pool silently dropped the push once the
+    // depth was exceeded while the matching pop still popped, which desynchronises the stack
+    // from real GL state for the rest of the session -- geometry then renders with someone
+    // else's matrix. Growing costs one allocation at the new high-water mark and never again.
+    private static Matrix4f[] mvPoolArr = newMatrixArray(64);
     private static int mvPoolIdx = 0;
-    private static final Matrix4f[] projPoolArr = new Matrix4f[8];
+    private static Matrix4f[] projPoolArr = newMatrixArray(16);
     private static int projPoolIdx = 0;
-    static {
-        for (int i = 0; i < mvPoolArr.length; i++) mvPoolArr[i] = new Matrix4f();
-        for (int i = 0; i < projPoolArr.length; i++) projPoolArr[i] = new Matrix4f();
+
+    private static Matrix4f[] newMatrixArray(int size) {
+        Matrix4f[] arr = new Matrix4f[size];
+        for (int i = 0; i < size; i++) arr[i] = new Matrix4f();
+        return arr;
+    }
+
+    private static Matrix4f[] growMatrixArray(Matrix4f[] arr) {
+        Matrix4f[] grown = java.util.Arrays.copyOf(arr, arr.length * 2);
+        for (int i = arr.length; i < grown.length; i++) grown[i] = new Matrix4f();
+        return grown;
     }
     // Temp matrix for multMatrix — avoids allocation
     private static final Matrix4f multMatrixTemp = new Matrix4f();
 
     public static void pushMatrix() {
         if (currentMatrixMode == GL_PROJECTION) {
-            if (projPoolIdx < projPoolArr.length) {
-                projPoolArr[projPoolIdx].set(currentProjection);
-                projPoolIdx++;
-            }
+            if (projPoolIdx == projPoolArr.length) projPoolArr = growMatrixArray(projPoolArr);
+            projPoolArr[projPoolIdx].set(currentProjection);
+            projPoolIdx++;
         } else {
-            if (mvPoolIdx < mvPoolArr.length) {
-                mvPoolArr[mvPoolIdx].set(currentModelView);
-                mvPoolIdx++;
-            }
+            if (mvPoolIdx == mvPoolArr.length) mvPoolArr = growMatrixArray(mvPoolArr);
+            mvPoolArr[mvPoolIdx].set(currentModelView);
+            mvPoolIdx++;
         }
     }
 
