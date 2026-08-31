@@ -17,7 +17,6 @@
     "render.GameOptionsMixin",
     "render.ModelPartMixin",
     "render.WorldRendererMixin",
-    "render.EntityRenderDispatcherMixin",
     "render.GameRendererMixin",
     "perf.EntityTickMixin",
     "perf.MobAiThrottleMixin",
@@ -28,7 +27,8 @@
     "perf.ShadowLodMixin",
     "perf.SprintFixMixin",
     "network.ClientConnectionMixin",
-    "perf.BlockModelRendererMixin"
+    "perf.BlockModelRendererMixin",
+    "render.BlockOutlineMixin"
   ],
   "injectors": {
     "defaultRequire": 1

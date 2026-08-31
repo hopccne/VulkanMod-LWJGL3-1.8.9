@@ -34,6 +34,7 @@ public class VertexBufferMixin {
     // Slot inside the shared chunk arena. When non-null the mesh lives in the arena and this
     // chunk can join the batched (indirect multi-draw) terrain pass; persistentVB is then unused.
     @Unique private net.vulkanmod.vulkan.memory.ChunkArena.Slot arenaSlot;
+    @Unique private net.vulkanmod.vulkan.memory.ChunkArena arena;
 
     // Reusable off-heap upload buffer — avoids ByteBuffer.allocateDirect per chunk upload
     @Unique private ByteBuffer uploadBuf;
@@ -115,8 +116,7 @@ public class VertexBufferMixin {
         // one vertex bind covers the whole terrain batch.
         int vertexSize = this.format != null ? this.format.getVertexSize() : 0;
         if (vertexSize > 0 && Drawer.getInstance().isBatchingAvailable()) {
-            net.vulkanmod.vulkan.memory.ChunkArena arena =
-                    net.vulkanmod.vulkan.memory.ChunkArena.forStride(vertexSize);
+            arena = net.vulkanmod.vulkan.memory.ChunkArena.forStride(vertexSize);
             net.vulkanmod.vulkan.memory.ChunkArena.Slot slot =
                     arena.allocate(arenaSlot, dataSize / vertexSize);
             if (slot != null) {
@@ -132,7 +132,7 @@ public class VertexBufferMixin {
         }
 
         if (arenaSlot != null) {
-            arenaSlot.arena.free(arenaSlot);
+            if (arena != null) arena.free(arenaSlot);
             arenaSlot = null;
         }
 
@@ -236,7 +236,7 @@ public class VertexBufferMixin {
         // Chunks are deleted constantly as the player moves. Without this the arena slot is
         // never returned and the arena grows until it can no longer be doubled.
         if (arenaSlot != null) {
-            arenaSlot.arena.free(arenaSlot);
+            if (arena != null) arena.free(arenaSlot);
             arenaSlot = null;
         }
         if (persistentVB != null) {

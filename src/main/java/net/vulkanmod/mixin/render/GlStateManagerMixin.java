@@ -182,72 +182,88 @@ public class GlStateManagerMixin {
     }
 
     // === Matrix Stack (eliminates glGetFloatv GPU-CPU sync) ===
+    //
+    // These hooks deliberately do NOT check Initializer.vulkanReady, unlike every other hook in
+    // this class. The software matrix stack has to shadow GL's from the very first call, because
+    // what matters is not just the current matrix but the *depth* of the stack: vulkanReady only
+    // flips after initializeGame has already rendered the loading screen and the resource
+    // reload, and any pushMatrix that happened before the flip whose popMatrix lands after it
+    // leaves our stack permanently offset from GL's. From then on every pop restores a matrix
+    // saved at the wrong nesting level.
+    //
+    // That offset is why the per-chunk glGetFloatv was load bearing: it was re-seeding the
+    // matrix on every chunk draw and hiding the desync. Mirroring unconditionally is the fix;
+    // VRenderSystem's matrix code is plain JOML arithmetic and needs no Vulkan device.
 
     @Inject(method = "matrixMode", at = @At("RETURN"))
     private static void onMatrixMode(int mode, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.matrixMode(mode);
     }
 
     @Inject(method = "pushMatrix", at = @At("RETURN"))
     private static void onPushMatrix(CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.pushMatrix();
     }
 
     @Inject(method = "popMatrix", at = @At("RETURN"))
     private static void onPopMatrix(CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.popMatrix();
     }
 
     @Inject(method = "loadIdentity", at = @At("RETURN"))
     private static void onLoadIdentity(CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.loadIdentity();
     }
 
     @Inject(method = "translatef", at = @At("RETURN"))
     private static void onTranslateF(float x, float y, float z, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.translatef(x, y, z);
     }
 
     @Inject(method = "translated", at = @At("RETURN"))
     private static void onTranslateD(double x, double y, double z, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.translatef((float) x, (float) y, (float) z);
     }
 
     @Inject(method = "rotatef", at = @At("RETURN"))
     private static void onRotate(float angle, float x, float y, float z, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.rotatef(angle, x, y, z);
     }
 
     @Inject(method = "scalef", at = @At("RETURN"))
     private static void onScaleF(float x, float y, float z, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.scalef(x, y, z);
     }
 
     @Inject(method = "scaled", at = @At("RETURN"))
     private static void onScaleD(double x, double y, double z, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.scalef((float) x, (float) y, (float) z);
     }
 
     @Inject(method = "ortho", at = @At("RETURN"))
     private static void onOrtho(double l, double r, double b, double t, double n, double f, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         VRenderSystem.ortho(l, r, b, t, n, f);
     }
 
     @Inject(method = "multiMatrix", at = @At("RETURN"))
     private static void onMultiMatrix(FloatBuffer fb, CallbackInfo ci) {
-        if (!Initializer.vulkanReady) return;
         fb.rewind();
         VRenderSystem.multMatrix(fb);
+    }
+
+    // === Fog ===
+    //
+    // Read from the arguments instead of querying GL back for GL_FOG_START / GL_FOG_END /
+    // GL_FOG_COLOR once per render layer.
+
+    @Inject(method = "fogStart", at = @At("RETURN"))
+    private static void onFogStart(float start, CallbackInfo ci) {
+        VRenderSystem.setFogStart(start);
+    }
+
+    @Inject(method = "fogEnd", at = @At("RETURN"))
+    private static void onFogEnd(float end, CallbackInfo ci) {
+        VRenderSystem.setFogEnd(end);
     }
 
     // === Texture Tracking (eliminates glGetInteger) ===

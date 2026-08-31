@@ -49,6 +49,17 @@ public class Initializer implements ClientModInitializer {
             VRenderSystem.initRenderer();
             vulkanReady = true;
             LOGGER.info("Vulkan renderer initialized successfully!");
+
+            // Announce the diagnostic flags. Without this, "no divergence was reported" and
+            // "the flag never reached the JVM" look identical in a log.
+            if (Boolean.getBoolean("vulkanmod.matrixdebug")) {
+                LOGGER.warn("[VRenderSystem] matrixdebug ACTIVE -- comparing the software matrix "
+                        + "stack against GL on every draw. Expect low FPS; this is a diagnostic mode.");
+            }
+            if (Boolean.getBoolean("vulkanmod.softwarematrix")) {
+                LOGGER.warn("[VRenderSystem] softwarematrix ACTIVE -- trusting the software matrix "
+                        + "stack instead of reading GL back per draw.");
+            }
         } catch (Exception e) {
             LOGGER.error("Failed to initialize Vulkan renderer", e);
             vulkanReady = false;

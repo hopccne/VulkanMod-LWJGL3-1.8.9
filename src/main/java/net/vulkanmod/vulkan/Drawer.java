@@ -91,7 +91,7 @@ public class Drawer {
     private IndirectBuffer zeroInstanceBuffer;  // 16 zero bytes, bound for non-batched draws
 
     private int mdiCmdCount = 0;
-    private ChunkArena mdiArena = null;
+    private VertexBuffer mdiArena = null;
     private Pipeline mdiPipeline = null;
     private long mdiIndexBuffer = 0;
     private long mdiIndexOffset = 0;
@@ -378,6 +378,13 @@ public class Drawer {
             autoIndexBuffer = this.triangleStripIndexBuffer;
         } else if (drawMode == 4) {
             autoIndexBuffer = this.trianglesIndexBuffer;
+        } else if (drawMode == 1 || drawMode == 2 || drawMode == 3) {
+            // GL_LINES / GL_LINE_LOOP / GL_LINE_STRIP. These were falling through to the
+            // exception below and never drawing, which is why the block selection outline was
+            // missing. Lines need no index buffer and their own pipeline topology.
+            drawLines(buffer, drawMode, vertexFormat, vertexCount);
+            currentIndex++;
+            return;
         } else {
             throw new RuntimeException("unknown drawType");
         }
@@ -386,6 +393,54 @@ public class Drawer {
 
         drawAutoIndexed(buffer, this.vertexBuffers[currentFrame], autoIndexBuffer.getIndexBuffer(), drawMode, vertexFormat, vertexCount);
         currentIndex++;
+    }
+
+    /**
+     * Non-indexed draw for line topologies.
+     *
+     * <p>GL_LINE_LOOP has no Vulkan equivalent, so it is drawn as a strip; the closing segment is
+     * lost, which for a box outline is invisible because Minecraft emits the loop closed anyway.
+     */
+    private void drawLines(ByteBuffer buffer, int drawMode, VertexFormat vertexFormat, int vertexCount) {
+        Pipeline pipeline = currentBoundPipeline;
+        if (pipeline == null) throw new RuntimeException("No pipeline bound");
+
+        int topology = (drawMode == 1) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+
+        VertexBuffer vertexBuffer = this.vertexBuffers[currentFrame];
+        vertexBuffer.copyToVertexBuffer(vertexFormat.getVertexSize(), vertexCount, buffer);
+
+        VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
+
+        cachedPipelineState.update(currentBlendState, VRenderSystem.getDepthState(),
+                currentLogicOpState, VRenderSystem.getColorMask(), topology);
+        long handle = pipeline.getHandle(cachedPipelineState);
+        if (handle != lastBoundPipelineId || pipeline != lastBoundPipelineHandle) {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
+            trackPipeline(pipeline);
+            lastBoundPipelineHandle = pipeline;
+            lastBoundPipelineId = handle;
+        }
+
+        // Declared dynamic for line pipelines. Clamped to 1.0 when the device lacks wideLines,
+        // where anything else is a validation error.
+        vkCmdSetLineWidth(commandBuffer, Vulkan.supportsWideLines()
+                ? Math.max(1.0f, VRenderSystem.getShaderLineWidth()) : 1.0f);
+
+        bindUniformsAndDescriptors(pipeline);
+        pushChunkOffsetIfNeeded(pipeline, commandBuffer);
+        bindZeroInstanceBuffer(pipeline, commandBuffer);
+
+        long vbId = vertexBuffer.getId();
+        long vbOffset = vertexBuffer.getOffset();
+        drawVBId.put(0, vbId);
+        drawVBOffset.put(0, vbOffset);
+        vkCmdBindVertexBuffers(commandBuffer, 0, drawVBId, drawVBOffset);
+        lastBoundVB = vbId;
+        lastBoundVBOffset = vbOffset;
+
+        vkCmdDraw(commandBuffer, vertexCount, 1, 0, 0);
+        if (PerformanceProfiler.ENABLED) PerformanceProfiler.drawCallCount++;
     }
 
     public void draw(VertexBuffer vertexBuffer, IndexBuffer indexBuffer, int indexCount, int drawMode) {
@@ -427,6 +482,7 @@ public class Drawer {
 
         // Baseline for the frame: no chunk offset, and no camera matrix until setupTerrain
         // establishes one (a menu frame never renders terrain at all).
+        VRenderSystem.beginFrame();
         VRenderSystem.clearChunkOffset();
         VRenderSystem.invalidateCameraMvp();
         invalidateLayerCache();
@@ -768,9 +824,9 @@ public class Drawer {
         quadsIndexBuffer.checkCapacity(vertexCount);
         IndexBuffer ib = quadsIndexBuffer.getIndexBuffer();
 
-        if (!appendToBatch(pipeline, slot.arena, ib, vertexCount / 4 * 6, 0, slot.baseVertex,
+        if (!appendToBatch(pipeline, slot.getBuffer(), ib, vertexCount / 4 * 6, 0, slot.baseVertex,
                 offsetX, offsetY, offsetZ)) {
-            drawArenaDirect(pipeline, slot.arena, ib, vertexCount / 4 * 6, slot.baseVertex);
+            drawArenaDirect(pipeline, slot.getBuffer(), ib, vertexCount / 4 * 6, slot.baseVertex);
         }
         currentIndex++;
     }
@@ -789,12 +845,12 @@ public class Drawer {
         if (pipeline == null) throw new RuntimeException("No pipeline bound");
 
         quadsIndexBuffer.checkCapacity(vertexCount);
-        drawArenaDirect(pipeline, slot.arena, quadsIndexBuffer.getIndexBuffer(),
+        drawArenaDirect(pipeline, slot.getBuffer(), quadsIndexBuffer.getIndexBuffer(),
                 vertexCount / 4 * 6, slot.baseVertex);
         currentIndex++;
     }
 
-    private void drawArenaDirect(Pipeline pipeline, ChunkArena arena, IndexBuffer ib,
+    private void drawArenaDirect(Pipeline pipeline, VertexBuffer arenaBuffer, IndexBuffer ib,
                                  int indexCount, int baseVertex) {
         if (indexCount <= 0) return;
         VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
@@ -804,7 +860,7 @@ public class Drawer {
         pushChunkOffsetIfNeeded(pipeline, commandBuffer);
         bindZeroInstanceBuffer(pipeline, commandBuffer);
 
-        long arenaId = arena.getBuffer().getId();
+        long arenaId = arenaBuffer.getId();
         if (arenaId != lastBoundVB || lastBoundVBOffset != 0) {
             drawVBId.put(0, arenaId);
             drawVBOffset.put(0, 0L);
@@ -835,10 +891,10 @@ public class Drawer {
      * end of the render pass -- so an entire render layer normally collapses into a single
      * vkCmdDrawIndexedIndirect.
      */
-    private boolean appendToBatch(Pipeline pipeline, ChunkArena arena, IndexBuffer indexBuffer,
+    private boolean appendToBatch(Pipeline pipeline, VertexBuffer arenaBuffer, IndexBuffer indexBuffer,
                                   int indexCount, int firstIndex, int baseVertex,
                                   float offsetX, float offsetY, float offsetZ) {
-        if (indirectBuffers == null || indexCount <= 0) return false;
+        if (indirectBuffers == null || indexCount <= 0 || arenaBuffer == null) return false;
 
         // The pipeline handle encodes blend/depth/colour-mask state, so comparing handles also
         // catches a state change mid-layer.
@@ -849,7 +905,7 @@ public class Drawer {
         VulkanImage lightTex = VTextureSelector.getLightTexture();
 
         if (mdiCmdCount > 0
-                && (arena != mdiArena || pipeline != mdiPipeline || handle != mdiPipelineHandle
+                && (arenaBuffer != mdiArena || pipeline != mdiPipeline || handle != mdiPipelineHandle
                     || boundTex != mdiBoundTex || lightTex != mdiLightTex
                     || indexBuffer.getId() != mdiIndexBuffer || indexBuffer.getOffset() != mdiIndexOffset)) {
             flushTerrainBatch();
@@ -862,7 +918,7 @@ public class Drawer {
 
         if (mdiCmdCount == 0) {
             mdiBatchBase = mdiFrameCursor;
-            mdiArena = arena;
+            mdiArena = arenaBuffer;
             mdiPipeline = pipeline;
             mdiPipelineHandle = handle;
             mdiBoundTex = boundTex;
@@ -928,7 +984,7 @@ public class Drawer {
 
         int count = mdiCmdCount;
         Pipeline pipeline = mdiPipeline;
-        ChunkArena arena = mdiArena;
+        VertexBuffer arenaBuffer = mdiArena;
         long handle = mdiPipelineHandle;
 
         // Reset first: the binds below must not recurse back into a flush.
@@ -993,7 +1049,7 @@ public class Drawer {
         VRenderSystem.clearChunkOffset();
         pushChunkOffsetIfNeeded(pipeline, commandBuffer);
 
-        long arenaId = arena.getBuffer().getId();
+        long arenaId = arenaBuffer.getId();
         drawVBId.put(0, arenaId);
         drawVBOffset.put(0, 0L);
         vkCmdBindVertexBuffers(commandBuffer, 0, drawVBId, drawVBOffset);

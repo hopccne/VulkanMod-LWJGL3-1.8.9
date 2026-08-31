@@ -190,6 +190,9 @@ public class Vulkan {
     private static StagingBuffer[] stagingBuffers;
 
     private static boolean multiDrawIndirectSupported = false;
+    private static boolean wideLinesSupported = false;
+
+    public static boolean supportsWideLines() { return wideLinesSupported; }
     private static boolean drawIndirectFirstInstanceSupported = false;
 
     /** True when the device can execute a batched terrain pass as one indirect multi-draw. */
@@ -257,6 +260,7 @@ public class Vulkan {
         vkDestroyCommandPool(device, TransferQueue.getCommandPool(), null);
 
         PerformanceProfiler.cleanUpGpuTimers();
+        net.vulkanmod.vulkan.memory.ChunkArena.cleanUpAll();
         TransferQueue.cleanUp();
 
         vkDestroyDevice(device, null);
@@ -450,6 +454,11 @@ public class Vulkan {
             if (availableFeatures.drawIndirectFirstInstance()) {
                 deviceFeatures.drawIndirectFirstInstance(true);
                 drawIndirectFirstInstanceSupported = true;
+            }
+            // Needed for the block selection outline, which Minecraft draws with glLineWidth(2).
+            if (availableFeatures.wideLines()) {
+                deviceFeatures.wideLines(true);
+                wideLinesSupported = true;
             }
 
             VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.callocStack(stack);

@@ -43,7 +43,12 @@ public class TessellatorMixin {
         }
 
         int drawMode = this.buffer.getDrawMode();
-        if (drawMode != 7 && drawMode != 6 && drawMode != 5 && drawMode != 4) {
+        // 7/6/5/4 are the triangle topologies; 3/2/1 are LINE_STRIP / LINE_LOOP / LINES, which
+        // Minecraft uses for the block selection outline, hitboxes and debug lines. Letting those
+        // "fall through to GL" meant they were never drawn at all, since GL renders to a hidden
+        // 1x1 window.
+        boolean lineMode = drawMode == 1 || drawMode == 2 || drawMode == 3;
+        if (!lineMode && drawMode != 7 && drawMode != 6 && drawMode != 5 && drawMode != 4) {
             return; // fall through to GL
         }
 
@@ -52,7 +57,7 @@ public class TessellatorMixin {
 
         // --- Entity draw batching ---
         // Batching reduces GL reads from ~72/entity (per cuboid) to ~12 (per ModelPart).
-        if (Drawer.isBatching()) {
+        if (Drawer.isBatching() && !lineMode) {
             if (!Drawer.isBatchPipelineReady()) {
                 Pipeline pipeline = PipelineManager.getInstance().getPipelineForFormat(format);
                 if (pipeline == null) {

@@ -56,6 +56,7 @@ public class PerformanceProfiler {
     public static int mvpCacheHits = 0;
     public static int mvpCacheMisses = 0;
     public static long glGetFloatvNs = 0;
+    public static long glReadbackCount = 0;
     public static long matrixMultiplyNs = 0;
 
     // Texture sync
@@ -229,11 +230,11 @@ public class PerformanceProfiler {
         sb.append("╠──────────────────────────────────────────────────────────────────╣\n");
         sb.append(String.format("║ DRAW CALLS: %d total (%.1f/frame), %d persistent\n", dc, drawsPerFrame, drawPersistentCount));
         sb.append(String.format("║   tessellator draws: %.1f µs avg/frame\n", tessellatorDrawTotalNs / 1000.0 / fc));
-        if (net.vulkanmod.vulkan.EntityOcclusionCuller.ENABLED) {
-            sb.append(String.format("║   ENTITY OCCLUSION: %d culled, %d raycast tests (this frame)\n",
-                    net.vulkanmod.vulkan.EntityOcclusionCuller.culledThisFrame,
-                    net.vulkanmod.vulkan.EntityOcclusionCuller.testedThisFrame));
-        }
+        sb.append(String.format("║   GL MATRIX READBACK: %s (%d reads/frame, %.1f us/frame)\n",
+                net.vulkanmod.vulkan.VRenderSystem.isSoftwareStackTrusted()
+                        ? "software stack trusted -- 1 validation read per frame"
+                        : "FALLBACK ACTIVE -- stack diverged, reading per chunk",
+                glReadbackCount / Math.max(1, fc), glGetFloatvNs / 1000.0 / fc));
         if (Drawer.indirectFlushCount > 0) {
             sb.append(String.format("║   BATCHED TERRAIN: %.1f indirect flushes/frame, %.1f chunks/flush\n",
                     (double) Drawer.indirectFlushCount / fc,

@@ -67,8 +67,6 @@ public class WorldRendererMixin {
         // Begin entity instance collection for this frame
         EntityInstanceRenderer.getInstance().beginFrame();
 
-        net.vulkanmod.vulkan.EntityOcclusionCuller.beginFrame();
-
     }
 
     // renderEntities also runs after camera setup — sync again in case

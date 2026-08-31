@@ -155,7 +155,7 @@ public class Pipeline {
             // ===> ASSEMBLY STAGE <===
             VkPipelineInputAssemblyStateCreateInfo inputAssembly = VkPipelineInputAssemblyStateCreateInfo.callocStack(stack);
             inputAssembly.sType(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
-            inputAssembly.topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            inputAssembly.topology(state.topology);
             inputAssembly.primitiveRestartEnable(false);
 
             // ===> VIEWPORT & SCISSOR
@@ -221,7 +221,13 @@ public class Pipeline {
             // ===> DYNAMIC STATES <===
             VkPipelineDynamicStateCreateInfo dynamicStates = VkPipelineDynamicStateCreateInfo.callocStack(stack);
             dynamicStates.sType(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-            dynamicStates.pDynamicStates(stack.ints(VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR));
+            boolean lineTopology = state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                    || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+            dynamicStates.pDynamicStates(lineTopology
+                    ? stack.ints(VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_VIEWPORT,
+                                 VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_LINE_WIDTH)
+                    : stack.ints(VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_VIEWPORT,
+                                 VK_DYNAMIC_STATE_SCISSOR));
 
             VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.callocStack(1, stack);
             pipelineInfo.sType(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
@@ -1076,6 +1082,9 @@ public class Pipeline {
         int colorMask;
         LogicOpState logicOpState;
         boolean cullState;
+        // Topology is baked into a VkPipeline, so line draws (the block selection outline,
+        // hitboxes, debug lines) need their own variant rather than a dynamic state toggle.
+        int topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         private int cachedHash;
 
         public PipelineState(BlendState blendState, DepthState depthState, LogicOpState logicOpState, ColorMask colorMask) {
@@ -1088,11 +1097,17 @@ public class Pipeline {
         }
 
         public void update(BlendState blendState, DepthState depthState, LogicOpState logicOpState, int colorMask) {
+            update(blendState, depthState, logicOpState, colorMask, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        }
+
+        public void update(BlendState blendState, DepthState depthState, LogicOpState logicOpState,
+                           int colorMask, int topology) {
             this.blendState = blendState;
             this.depthState = depthState;
             this.logicOpState = logicOpState;
             this.colorMask = colorMask;
             this.cullState = VRenderSystem.cull;
+            this.topology = topology;
             this.cachedHash = computeHash();
         }
 
@@ -1102,6 +1117,7 @@ public class Pipeline {
             if (o == null || getClass() != o.getClass()) return false;
             PipelineState that = (PipelineState) o;
             return cullState == that.cullState && colorMask == that.colorMask
+                    && topology == that.topology
                     && blendState.equals(that.blendState) && depthState.equals(that.depthState)
                     && logicOpState.equals(that.logicOpState);
         }
@@ -1112,6 +1128,7 @@ public class Pipeline {
             h = 31 * h + logicOpState.hashCode();
             h = 31 * h + (cullState ? 1 : 0);
             h = 31 * h + colorMask;
+            h = 31 * h + topology;
             return h;
         }
 

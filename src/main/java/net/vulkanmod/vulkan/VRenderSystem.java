@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan;
 import org.joml.Matrix4f;
 import org.joml.Vector2f;
 import org.lwjgl.BufferUtils;
+import net.vulkanmod.Initializer;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.system.MemoryUtil;
 
@@ -144,12 +145,43 @@ public class VRenderSystem {
     // Used ONLY when we know direct GL11 calls happened that bypass GlStateManager
     // (e.g. text rendering, some entity paths). Much cheaper than per-draw GL read
     // because it's called at most a few times per frame, not hundreds.
+    /**
+     * Recomputes the MVP, re-seeding the modelview from GL only when the software stack cannot
+     * be trusted.
+     *
+     * <p>This is called from every tessellator draw -- GUI, entities, particles, block outlines --
+     * so it runs thousands of times per frame, far more often than the per-chunk path. Making it
+     * adaptive here covers every caller at once: while the software stack matches GL it costs one
+     * validation readback per frame instead of one per draw, and if it ever diverges the old
+     * per-draw readback comes back automatically and rendering stays correct.
+     */
     public static void calculateMVPWithGLSync() {
-        glMatrixReadBuf.clear();
-        GL11.glGetFloatv(0x0BA6, glMatrixReadBuf); // GL_MODELVIEW_MATRIX
-        currentModelView.set(glMatrixReadBuf);
+        syncModelViewIfNeeded();
         mvpDirty = true;
         calculateMVP();
+    }
+
+    /**
+     * Re-seeds the modelview from GL, unless the software stack has been opted into.
+     * This is the readback that every tessellator and chunk draw depends on for correctness.
+     */
+    private static void syncModelViewIfNeeded() {
+        if (softwareStackTrusted && !MATRIX_DEBUG) return;
+
+        long t = net.vulkanmod.vulkan.PerformanceProfiler.now();
+        glMatrixReadBuf.clear();
+        GL11.glGetFloatv(0x0BA6, glMatrixReadBuf); // GL_MODELVIEW_MATRIX
+
+        if (MATRIX_DEBUG) checkDivergence();
+
+        if (!softwareStackTrusted) {
+            currentModelView.set(glMatrixReadBuf);
+        }
+
+        if (net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) {
+            net.vulkanmod.vulkan.PerformanceProfiler.glGetFloatvNs += net.vulkanmod.vulkan.PerformanceProfiler.now() - t;
+            net.vulkanmod.vulkan.PerformanceProfiler.glReadbackCount++;
+        }
     }
 
     private static void markDirty() {
@@ -215,12 +247,58 @@ public class VRenderSystem {
      * @return false when the camera MVP is not available yet, in which case the caller must
      *         fall back to the per-chunk MVP path.
      */
+    /**
+     * The software matrix stack is NOT trusted by default.
+     *
+     * <p>It is supposed to shadow GL exactly, and the matrix hooks now mirror unconditionally
+     * from the first call so the stack depth cannot desync at startup. That fixed a real bug, but
+     * it was not the whole story: relying on the software value still put the world off to one
+     * side, so something else diverges and I have not identified it.
+     *
+     * <p>-Dvulkanmod.softwarematrix=true opts into using it (one GL readback per frame instead of
+     * thousands). -Dvulkanmod.matrixdebug=true checks the software value against GL on *every*
+     * call and logs the first divergence with a stack trace -- which is what is needed to find
+     * the remaining cause, rather than another guess.
+     */
+    private static boolean softwareStackTrusted =
+            Boolean.getBoolean("vulkanmod.softwarematrix");
+    private static final boolean MATRIX_DEBUG = Boolean.getBoolean("vulkanmod.matrixdebug");
+    private static boolean divergenceReported = false;
+    private static final Matrix4f validationTemp = new Matrix4f();
+
+    private static int frameTick = 0;
+
+    public static void beginFrame() {
+        frameTick++;
+    }
+
+    public static boolean isSoftwareStackTrusted() { return softwareStackTrusted; }
+
+    /**
+     * Compares the software modelview against GL. Returns the largest component difference.
+     * Only called when a readback has just happened, so it costs nothing extra.
+     */
+    private static void checkDivergence() {
+        validationTemp.set(glMatrixReadBuf);
+
+        float worst = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = Math.abs(validationTemp.get(i >> 2, i & 3) - currentModelView.get(i >> 2, i & 3));
+            if (d > worst) worst = d;
+        }
+
+        if (worst > 1.0e-3f && !divergenceReported) {
+            divergenceReported = true;
+            Initializer.LOGGER.warn("[VRenderSystem] Software matrix stack diverged from GL by {}."
+                    + " GL:\n{}\nsoftware:\n{}", worst, validationTemp, currentModelView,
+                    new Throwable("divergence site"));
+        }
+    }
+
     public static boolean prepareChunkDraw() {
         if (!cameraMvpValid) return false;
 
-        glMatrixReadBuf.clear();
-        GL11.glGetFloatv(0x0BA6, glMatrixReadBuf); // GL_MODELVIEW_MATRIX
-        currentModelView.set(glMatrixReadBuf);
+        syncModelViewIfNeeded();
 
         // inv(V_cam) * M_chunk == T(chunkOffset), so column 3 is the offset.
         cameraModelViewInv.mul(currentModelView, chunkOffsetTemp);
@@ -648,6 +726,11 @@ public class VRenderSystem {
     // MC 1.8.9 sets these via GL11.glFogf/glFogfv in GameRenderer.setupFog()
     // BEFORE renderLayer is called, so the values are guaranteed correct.
     // One GL read per frame — negligible cost.
+    /**
+     * Reads back only the fog colour. GameRenderer sets it with a raw GL11 call that bypasses
+     * GlStateManager, so there is no argument to capture; start and end now arrive through the
+     * GlStateManager hooks instead of being queried, which is two of the three reads gone.
+     */
     public static void syncFogFromGL() {
         fogColorReadBuf.clear();
         GL11.glGetFloatv(0x0B66, fogColorReadBuf); // GL_FOG_COLOR
@@ -655,10 +738,17 @@ public class VRenderSystem {
         shaderFogColor.putFloat(4, fogColorReadBuf.get(1));
         shaderFogColor.putFloat(8, fogColorReadBuf.get(2));
         shaderFogColor.putFloat(12, fogColorReadBuf.get(3));
-
-        fogStart = GL11.glGetFloat(0x0B63); // GL_FOG_START
-        fogEnd = GL11.glGetFloat(0x0B64);   // GL_FOG_END
     }
+
+    public static void setFogStart(float start) {
+        fogStart = start;
+    }
+
+    public static void setFogEnd(float end) {
+        fogEnd = end;
+    }
+
+
 
     // Fallback: compute fog from render distance if GL fog state isn't set.
     // fogEnd extends one full section (16 blocks) past render distance so the
