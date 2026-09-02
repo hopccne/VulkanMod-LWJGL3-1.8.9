@@ -33,7 +33,18 @@
     "perf.ChunkInfoAccessor",
     "render.BlockOutlineMixin",
     "render.AutoWorldMixin",
-    "render.SettingsKeyMixin"
+    "render.SettingsKeyMixin",
+    "render.TitleScreenPanoramaMixin",
+    "render.EndPortalRendererMixin",
+    "feature.HeldItemPoseMixin",
+    "feature.AttackingMixin",
+    "feature.ItemGlintMixin",
+    "feature.BlockSelectionMixin",
+    "feature.FireOverlayMixin",
+    "feature.InGameHudMixin",
+    "feature.FovModMixin",
+    "feature.CloudsMixin",
+    "perf.CloudBatchMixin"
   ],
   "injectors": {
     "defaultRequire": 1

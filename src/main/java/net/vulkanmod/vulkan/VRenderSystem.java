@@ -723,9 +723,23 @@ public class VRenderSystem {
     private static final int[] screenW = new int[1], screenH = new int[1];
     private static final Vector2f screenSizeVec = new Vector2f();
 
-    public static Vector2f getScreenSize() {
+    /**
+     * The framebuffer size, refreshed once a frame rather than read from GLFW on every call.
+     *
+     * <p>glfwGetFramebufferSize is a call into the window system, and sampling the client thread
+     * put 2.7% of it inside this query. The size cannot change between two draws of the same
+     * frame: a resize goes through swap chain recreation, which starts a new frame anyway.
+     */
+    public static void refreshScreenSize() {
         glfwGetFramebufferSize(window, screenW, screenH);
-        screenSizeVec.set((float)screenW[0], (float)screenH[0]);
+        screenSizeVec.set((float) screenW[0], (float) screenH[0]);
+    }
+
+    public static int getScreenWidth() { return screenW[0]; }
+
+    public static int getScreenHeight() { return screenH[0]; }
+
+    public static Vector2f getScreenSize() {
         return screenSizeVec;
     }
 

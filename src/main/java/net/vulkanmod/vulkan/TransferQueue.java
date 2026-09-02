@@ -59,14 +59,40 @@ public class TransferQueue {
         }
     }
 
+    /**
+     * The thread the open recording belongs to.
+     *
+     * <p>A VkCommandBuffer may only be recorded by one thread at a time, and uploads come from more
+     * than one: the frame's own texture work runs on the client thread while other paths can be
+     * reached from elsewhere. The shared recording is therefore handed out only to the thread that
+     * opened it; anything else gets its own buffer and submits it itself, exactly as before.
+     */
+    private static volatile Thread recordingThread;
+
+    /**
+     * Opens a recording that collects the frame's transfers into one command buffer.
+     *
+     * <p>Without it every texture and buffer upload ended in its own vkQueueSubmit and its own
+     * fence. Sampling the client thread put 7.1% of it inside that submit -- the cost is per
+     * submit, not per byte, so a frame that touched a dozen small textures paid a dozen times.
+     *
+     * <p>Ordering is safe because transfers are submitted to the graphics queue, the same queue the
+     * frame's draws go to, and {@link #endRecording()} runs before the frame is submitted. Work on
+     * one queue executes in submission order, so the uploads have landed before any draw reads
+     * them.
+     */
     public static void startRecording() {
+        if (currentCmdBuffer != null) return;
         currentCmdBuffer = beginCommands();
+        recordingThread = Thread.currentThread();
     }
 
     public static void endRecording() {
-        long fence = endCommands(currentCmdBuffer);
+        CommandBuffer buffer = currentCmdBuffer;
+        if (buffer == null) return;
         currentCmdBuffer = null;
-        Synchronization.addFence(fence);
+        recordingThread = null;
+        Synchronization.addFence(endCommands(buffer));
     }
 
     /** True while a batched recording session started by {@link #startRecording()} is open. */
@@ -74,20 +100,22 @@ public class TransferQueue {
         return currentCmdBuffer != null;
     }
 
+    /** Whether this thread may append to the shared recording. */
+    private static boolean ownsRecording() {
+        return currentCmdBuffer != null && recordingThread == Thread.currentThread();
+    }
+
     public static CommandBuffer getCommandBuffer() {
-        if (currentCmdBuffer != null) {
-            return currentCmdBuffer;
-        } else {
-            return beginCommands();
-        }
+        return ownsRecording() ? currentCmdBuffer : beginCommands();
     }
 
     public static long endIfNeeded(CommandBuffer commandBuffer) {
-        if (currentCmdBuffer != null) {
+        // Compared by identity rather than trusting the caller: a buffer obtained before the
+        // recording opened must still be submitted on its own.
+        if (commandBuffer == currentCmdBuffer && ownsRecording()) {
             return VK_NULL_HANDLE;
-        } else {
-            return endCommands(commandBuffer);
         }
+        return endCommands(commandBuffer);
     }
 
     public synchronized static CommandBuffer beginCommands() {

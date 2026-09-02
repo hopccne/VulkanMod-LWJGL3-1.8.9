@@ -17,6 +17,12 @@ A complete modernization of Minecraft 1.8.9's rendering pipeline.
 3. **Full 1.8.9 Compatibility**: Maintains complete compatibility with 1.8.9 
    mods, servers, and gameplay.
 
+## Comparison
+
+| Lunar Client | VulkanMod |
+| :---: | :---: |
+| ![Lunar Client](lunar.png) | ![VulkanMod](vulkanmod.png) |
+
 ## Why This Matters
 
 - **Performance**: Vulkan reduces draw call overhead significantly

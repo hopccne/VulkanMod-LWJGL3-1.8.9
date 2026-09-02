@@ -47,6 +47,10 @@ public class ChunkRebuildPriorityMixin {
     @Unique private Set<BuiltChunk> vulkanmodVisibleSet;
     @Unique private int vulkanmodLastDrainTick = Integer.MIN_VALUE;
 
+    // Set by the iterator redirect and read by the nanoTime redirect a few instructions later in
+    // the same call, so it never has to survive across a frame.
+    @Unique private boolean vulkanmodBatchFrame = false;
+
     /** -Dvulkanmod.norebuildpriority=true restores vanilla's hash order, for A/B measurement. */
     @Unique private static final boolean VULKANMOD_PRIORITY =
             !Boolean.getBoolean("vulkanmod.norebuildpriority");
@@ -59,13 +63,18 @@ public class ChunkRebuildPriorityMixin {
         // the game does while terrain streams in, so spacing it out steadies the frame rate at
         // the cost of terrain appearing more slowly.
         int every = net.vulkanmod.config.VulkanModConfig.lazyChunkLoading.ticks;
+        vulkanmodBatchFrame = false;
         if (every > 0) {
             int now = net.vulkanmod.config.VulkanModConfig.tickCounter;
             if (now - vulkanmodLastDrainTick < every) return java.util.Collections.emptyIterator();
             vulkanmodLastDrainTick = now;
+            vulkanmodBatchFrame = true;
         }
 
-        if (!VULKANMOD_PRIORITY) return pending.iterator();
+        if (!VULKANMOD_PRIORITY
+                || !net.vulkanmod.config.VulkanModConfig.REBUILD_PRIORITY.value) {
+            return pending.iterator();
+        }
 
         if (vulkanmodVisibleFirst == null) {
             vulkanmodVisibleFirst = new ArrayList<>();
@@ -96,5 +105,24 @@ public class ChunkRebuildPriorityMixin {
         vulkanmodVisibleFirst.addAll(vulkanmodRest);
 
         return new net.vulkanmod.vulkan.render.VisibleFirstIterator(vulkanmodVisibleFirst, pending);
+    }
+
+    /**
+     * Lifts vanilla's per frame time budget on the frames a batch is due.
+     *
+     * <p>The setting is the spacing between batches, not a rate per section. Without this the two
+     * interact the wrong way round: vanilla stops the drain as soon as finishTimeNano passes, which
+     * is a couple of sections, so "every 30 ticks" meant a couple of sections every 30 ticks and
+     * terrain crawled in one piece at a time.
+     *
+     * <p>Returning 0 keeps {@code finishTimeNano - nanoTime()} positive, so the loop runs until the
+     * pending set is empty or ChunkBuilder.send reports its queue full. That queue is what bounds
+     * the batch, which is the bound that was wanted: as many sections as the builder will take,
+     * then nothing until the next batch.
+     */
+    @Redirect(method = "updateChunks",
+            at = @At(value = "INVOKE", target = "Ljava/lang/System;nanoTime()J"))
+    private long vulkanmodBatchBudget() {
+        return vulkanmodBatchFrame ? 0L : System.nanoTime();
     }
 }

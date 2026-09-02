@@ -257,6 +257,20 @@ object Display {
     val isActive: Boolean
         get() = true
 
+    /**
+     * Resizes the window directly.
+     *
+     * LWJGL2's setDisplayMode is not implemented by this shim, and the compile classpath still
+     * carries the real LWJGL2 jar -- so a call to it compiles and then fails at runtime with
+     * NoSuchMethodError, because this object is the class that actually gets loaded. This is the
+     * supported way to ask for a size, used by the profiling harness to make runs comparable.
+     */
+    @JvmStatic
+    fun setWindowSize(width: Int, height: Int) {
+        if (!isCreated) return
+        GLFW.glfwSetWindowSize(handle, width, height)
+    }
+
     @JvmStatic
     fun setResizable(isResizable: Boolean) {
         resizable = isResizable
@@ -265,8 +279,20 @@ object Display {
         }
     }
 
+    /**
+     * The top of the game's own FPS slider, where it is labelled "Unlimited".
+     *
+     * The game itself agrees this value means no limit -- isFramerateValid() returns false at it,
+     * which is what draws the "Unlimited" caption. It still hands the number to Display.sync, so
+     * LWJGL2 dutifully holds the frame rate at exactly 260 anyway. That was a hard ceiling on every
+     * scene light enough to run faster, and Sync burns the client thread in sleep and yield loops
+     * to enforce it, so the cap cost CPU as well as frames.
+     */
+    private const val UNLIMITED_FPS = 260
+
     @JvmStatic
     fun sync(fps: Int) {
+        if (fps >= UNLIMITED_FPS) return
         Sync.sync(fps)
     }
 

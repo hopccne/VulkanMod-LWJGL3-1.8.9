@@ -57,7 +57,11 @@ public class Drawer {
     // only have to happen once for the whole layer instead of once per chunk. The comparison is
     // a memcmp over ~64-96 bytes, far cheaper than the mapped-memory write plus driver call it
     // avoids.
-    private static byte[] lastUboBytes = new byte[0];
+    // The previous draw's UBO contents, kept off heap so the comparison against the live buffer
+    // is a direct-to-direct read: both sides are then plain loads the JIT compiles to one
+    // instruction each, instead of a bounds checked ByteBuffer.get per byte on one side and an
+    // array load on the other.
+    private static ByteBuffer lastUboSnapshot = MemoryUtil.memAlloc(1024);
     private static int lastUboByteCount = -1;
     private static final int[] lastUboOffsets = new int[8];
     private static Pipeline lastUboPipeline;
@@ -146,6 +150,14 @@ public class Drawer {
     private AutoIndexBuffer triangleStripIndexBuffer;
     private AutoIndexBuffer trianglesIndexBuffer;
     private UniformBuffers uniformBuffers;
+
+    /**
+     * -Dvulkanmod.legacysubmit=true restores the pre-measurement command buffer handling: an
+     * explicit vkResetCommandBuffer and no ONE_TIME_SUBMIT flag. It exists so the two can be
+     * compared from one build in one session, which is the only way the comparison means
+     * anything -- two builds run minutes apart landed in scenes with three times the GPU load.
+     */
+    private static final boolean LEGACY_SUBMIT = Boolean.getBoolean("vulkanmod.legacysubmit");
 
     private static int MAX_FRAMES_IN_FLIGHT;
     private ArrayList<Long> imageAvailableSemaphores;
@@ -259,6 +271,7 @@ public class Drawer {
      * changed since the previous draw. Returns with drawDynOffsets holding the offsets to use.
      */
     private void bindUniformsAndDescriptors(Pipeline pipeline) {
+        final long tBind = PerformanceProfiler.now();
         VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
 
         List<UBO> ubos = pipeline.getUBOs();
@@ -272,15 +285,14 @@ public class Drawer {
             totalBytes += ubo.getBuffer().remaining();
         }
 
-        boolean reuse = pipeline == lastUboPipeline && lastUboByteCount == totalBytes && uboCount <= lastUboOffsets.length;
+        boolean reuse = pipeline == lastUboPipeline && lastUboByteCount == totalBytes
+                && uboCount <= lastUboOffsets.length && totalBytes <= lastUboSnapshot.capacity();
         if (reuse) {
             int p = 0;
             for (int i = 0; i < uboCount && reuse; i++) {
                 ByteBuffer buf = ubos.get(i).getBuffer();
                 int n = buf.remaining();
-                for (int j = 0; j < n; j++) {
-                    if (lastUboBytes[p + j] != buf.get(buf.position() + j)) { reuse = false; break; }
-                }
+                reuse = sameBytes(buf, buf.position(), lastUboSnapshot, p, n);
                 p += n;
             }
         }
@@ -288,13 +300,17 @@ public class Drawer {
         if (reuse) {
             for (int i = 0; i < uboCount; i++) drawDynOffsets.put(i, lastUboOffsets[i]);
         } else {
-            if (lastUboBytes.length < totalBytes) lastUboBytes = new byte[totalBytes];
+            if (lastUboSnapshot.capacity() < totalBytes) {
+                MemoryUtil.memFree(lastUboSnapshot);
+                lastUboSnapshot = MemoryUtil.memAlloc(Math.max(1024, totalBytes));
+            }
+            long snapshotAddress = MemoryUtil.memAddress0(lastUboSnapshot);
             int p = 0;
             for (int i = 0; i < uboCount; i++) {
                 UBO ubo = ubos.get(i);
                 ByteBuffer buf = ubo.getBuffer();
                 int n = buf.remaining();
-                for (int j = 0; j < n; j++) lastUboBytes[p + j] = buf.get(buf.position() + j);
+                MemoryUtil.memCopy(MemoryUtil.memAddress(buf), snapshotAddress + p, n);
                 p += n;
 
                 int dynamicOffset = uniformBuffers.getUsedBytes();
@@ -324,6 +340,30 @@ public class Drawer {
             drawDynOffsets.limit(drawDynOffsets.capacity());
         }
         lastBoundDS = descriptorSet;
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.uploadBindAndDrawTotalNs += PerformanceProfiler.now() - tBind;
+        }
+    }
+
+    /**
+     * Whether {@code n} bytes of two direct buffers are equal, comparing eight at a time.
+     *
+     * <p>This runs once per uniform block per draw call, so with a few hundred draws a frame the
+     * per byte version was thousands of bounds checked accessor calls per frame. Uniform blocks are
+     * std140, so their size is a multiple of four and the tail is at most one int.
+     */
+    private static boolean sameBytes(ByteBuffer a, int aOffset, ByteBuffer b, int bOffset, int n) {
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            if (a.getLong(aOffset + i) != b.getLong(bOffset + i)) return false;
+        }
+        for (; i + 4 <= n; i += 4) {
+            if (a.getInt(aOffset + i) != b.getInt(bOffset + i)) return false;
+        }
+        for (; i < n; i++) {
+            if (a.get(aOffset + i) != b.get(bOffset + i)) return false;
+        }
+        return true;
     }
 
     /**
@@ -472,17 +512,10 @@ public class Drawer {
     }
 
     public void initiateRenderPass() {
-        try (MemoryStack stack = stackPush()) {
-            IntBuffer width = stack.ints(0);
-            IntBuffer height = stack.ints(0);
-
-            glfwGetFramebufferSize(window, width, height);
-            if (width.get(0) == 0 && height.get(0) == 0) {
-                skipRendering = true;
-            } else {
-                skipRendering = false;
-            }
-        }
+        // The frame's one window system query. Everything else that needs the size reads the
+        // cached value, including the shader uniform that used to ask GLFW per draw.
+        VRenderSystem.refreshScreenSize();
+        skipRendering = VRenderSystem.getScreenWidth() == 0 && VRenderSystem.getScreenHeight() == 0;
 
         if (skipRendering) return;
 
@@ -494,6 +527,11 @@ public class Drawer {
 
         // Baseline for the frame: no chunk offset, and no camera matrix until setupTerrain
         // establishes one (a menu frame never renders terrain at all).
+        // Started from here because this runs on the client thread, so no plumbing is needed to
+        // find out which thread that is.
+        if (ClientThreadSampler.ENABLED) ClientThreadSampler.start(Thread.currentThread());
+
+        final long tPrologue = PerformanceProfiler.now();
         VRenderSystem.beginFrame();
         net.vulkanmod.vulkan.texture.SmartAnimations.beginFrame();
         VRenderSystem.clearChunkOffset();
@@ -510,7 +548,21 @@ public class Drawer {
         // Retire the transfer command buffers/fences submitted last frame. Without this the
         // TransferQueue pool only recycles on swap chain recreation, so a session leaks one
         // VkCommandBuffer + VkFence per texture upload until the driver runs out of handles.
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.framePrologueNs += PerformanceProfiler.now() - tPrologue;
+        }
+
+        // Blocks on last frame's texture and buffer transfers. Timed separately because a stall
+        // here is the GPU holding the client thread up, not work the client thread is doing.
+        final long tTransfer = PerformanceProfiler.now();
         Synchronization.waitFences();
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.transferFenceWaitNs += PerformanceProfiler.now() - tTransfer;
+        }
+
+        // Everything uploaded during this frame goes into one command buffer, closed and submitted
+        // just before the frame is submitted. Opened after waitFences, which recycles the pool.
+        TransferQueue.startRecording();
 
         // Acquire swap chain image BEFORE recording commands
         final long tAcquire = PerformanceProfiler.now();
@@ -537,11 +589,22 @@ public class Drawer {
         resetDescriptors();
         if (PerformanceProfiler.ENABLED) PerformanceProfiler.resetDescriptorsNs += PerformanceProfiler.now() - tDesc;
 
-        vkResetCommandBuffer(commandBuffers.get(imageIndex), 0);
+        final long tCmdSetup = PerformanceProfiler.now();
+        // Normally no explicit reset: the pool is created with RESET_COMMAND_BUFFER_BIT, so
+        // vkBeginCommandBuffer on a buffer in the executable state resets it implicitly. Calling
+        // vkResetCommandBuffer first made the driver do that work twice every frame.
+        if (LEGACY_SUBMIT) vkResetCommandBuffer(commandBuffers.get(imageIndex), 0);
 
         try (MemoryStack stack = stackPush()) {
             VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.callocStack(stack);
             beginInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+            // This buffer is re-recorded from scratch and submitted exactly once every frame,
+            // which is precisely what ONE_TIME_SUBMIT declares. Without it the driver has to
+            // assume the recording may be submitted again, so it cannot recycle the command
+            // memory it just consumed: the cost showed up as 96 us in vkBeginCommandBuffer and
+            // 128 us in vkQueueSubmit per frame, both of which are fixed costs that do not care
+            // how much is in the scene.
+            if (!LEGACY_SUBMIT) beginInfo.flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 
             VkRenderPassBeginInfo renderPassInfo = VkRenderPassBeginInfo.callocStack(stack);
             renderPassInfo.sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
@@ -585,6 +648,9 @@ public class Drawer {
 
             activeCommandBuffers[imageIndex] = true;
             renderPassStarted = true;
+        }
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.cmdBufferSetupNs += PerformanceProfiler.now() - tCmdSetup;
         }
 
         if (PerformanceProfiler.ENABLED) {
@@ -745,9 +811,17 @@ public class Drawer {
             // it rewrites, and compute cannot be dispatched inside a render pass -- so it goes in
             // its own buffer, submitted first. By now the CPU has written every command, so the
             // cull sees the complete batch.
+            // Closed before the frame's own submit so the uploads are ahead of the draws that
+            // read them in the graphics queue's ordering.
+            TransferQueue.endRecording();
+
+            final long tHzb = PerformanceProfiler.now();
             hzbPass.prepare(MAX_FRAMES_IN_FLIGHT);
             VkCommandBuffer hzbCmd = recordOcclusionPass();
             prevImageIndex = imageIndex;
+            if (PerformanceProfiler.ENABLED) {
+                PerformanceProfiler.hzbPrepNs += PerformanceProfiler.now() - tHzb;
+            }
             if (hzbCmd != null) {
                 submitInfo.pCommandBuffers(stack.pointers(hzbCmd, commandBuffers.get(imageIndex)));
             } else {
@@ -756,10 +830,14 @@ public class Drawer {
 
             vkResetFences(device, stack.longs(inFlightFences.get(currentFrame)));
 
+            final long tSubmit = PerformanceProfiler.now();
             int vkResult;
             if ((vkResult = vkQueueSubmit(getGraphicsQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
                 vkResetFences(device, stack.longs(inFlightFences.get(currentFrame)));
                 throw new RuntimeException("Failed to submit draw command buffer: " + vkResult);
+            }
+            if (PerformanceProfiler.ENABLED) {
+                PerformanceProfiler.drawFrameSubmitNs += PerformanceProfiler.now() - tSubmit;
             }
 
             VkPresentInfoKHR presentInfo = VkPresentInfoKHR.callocStack(stack);
@@ -769,7 +847,11 @@ public class Drawer {
             presentInfo.pSwapchains(stack.longs(getSwapChain()));
             presentInfo.pImageIndices(stack.ints(imageIndex));
 
+            final long tPresent = PerformanceProfiler.now();
             int presentResult = vkQueuePresentKHR(getPresentQueue(), presentInfo);
+            if (PerformanceProfiler.ENABLED) {
+                PerformanceProfiler.drawFramePresentNs += PerformanceProfiler.now() - tPresent;
+            }
 
             if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR || shouldRecreate) {
                 shouldRecreate = false;
@@ -789,6 +871,10 @@ public class Drawer {
     }
 
     private void recreateSwapChain() {
+        // Close any open transfer recording first: the wait below recycles the transfer pool, and
+        // a buffer still being recorded into would be handed out again underneath us.
+        TransferQueue.endRecording();
+
         // Wait only for in-flight frames instead of vkDeviceWaitIdle (which kills ALL GPU work)
         for (int i = 0; i < inFlightFences.size(); i++) {
             vkWaitForFences(device, inFlightFences.get(i), true, VUtil.UINT64_MAX);
@@ -845,7 +931,13 @@ public class Drawer {
     }
 
     private void drawAutoIndexed(ByteBuffer buffer, VertexBuffer vertexBuffer, IndexBuffer indexBuffer, int drawMode, VertexFormat vertexFormat, int vertexCount) {
+        final long tPath = PerformanceProfiler.now();
+        final long tCopy = PerformanceProfiler.now();
         vertexBuffer.copyToVertexBuffer(vertexFormat.getVertexSize(), vertexCount, buffer);
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.vertexCopyNs += PerformanceProfiler.now() - tCopy;
+            PerformanceProfiler.vertexCopyBytes += (long) vertexFormat.getVertexSize() * vertexCount;
+        }
 
         Pipeline boundPipeline = currentBoundPipeline;
         if (boundPipeline == null) throw new RuntimeException("No pipeline bound");
@@ -859,6 +951,9 @@ public class Drawer {
         else throw new RuntimeException("unknown drawMode: " + drawMode);
 
         uploadBindAndDraw(boundPipeline, vertexBuffer, indexBuffer, indexCount);
+        if (PerformanceProfiler.ENABLED) {
+            PerformanceProfiler.drawPathTotalNs += PerformanceProfiler.now() - tPath;
+        }
     }
 
 

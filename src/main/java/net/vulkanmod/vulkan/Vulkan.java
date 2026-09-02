@@ -667,8 +667,13 @@ public class Vulkan {
             depthAttachment.format(findDepthFormat());
             depthAttachment.samples(VK_SAMPLE_COUNT_1_BIT);
             depthAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
-            // Kept, not discarded: the hierarchical-Z pass reduces it into the depth pyramid.
-            depthAttachment.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+            // Only kept when something reads it back: the hierarchical-Z pass reduces it into the
+            // depth pyramid. With HZB off nothing does, and STORE would write the whole depth
+            // image out to memory at the end of every render pass for no reader -- a full screen
+            // write per frame whose cost is the same whether the scene is one block or a city.
+            depthAttachment.storeOp(net.vulkanmod.vulkan.compute.HZBCulling.ENABLED
+                    ? VK_ATTACHMENT_STORE_OP_STORE
+                    : VK_ATTACHMENT_STORE_OP_DONT_CARE);
             depthAttachment.stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE);
             depthAttachment.stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE);
             depthAttachment.initialLayout(VK_IMAGE_LAYOUT_UNDEFINED);
@@ -727,7 +732,13 @@ public class Vulkan {
                         swapChainExtent.width(), swapChainExtent.height(), 1,
                         depthFormat,
                         VK_IMAGE_TILING_OPTIMAL,
-                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        // SAMPLED is only declared when the HZB is actually going to sample it.
+                        // Declaring it unconditionally lets drivers fall back to an uncompressed
+                        // depth layout, since a sampled image has to be readable by anything --
+                        // which costs depth bandwidth on every draw of every frame.
+                        net.vulkanmod.vulkan.compute.HZBCulling.ENABLED
+                                ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                                : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                         pDepthImage,
                         pDepthImageMemory);
@@ -1218,11 +1229,22 @@ public class Vulkan {
         }
     }
 
+    /**
+     * Switches the swap chain's present mode between FIFO and the tear free modes.
+     *
+     * <p>The flag is recorded before the guard so a call made before the renderer exists is not
+     * lost: Minecraft sets vsync from initializeGame, well before the device is created, and the
+     * swap chain is built from this value when it is. Only the recreation is deferred.
+     *
+     * <p>Touching Drawer at that point is what has to be avoided. Its class initialiser builds a
+     * PipelineState, which initialises Pipeline, whose static fields cache Vulkan.getDevice() and
+     * create a pipeline cache -- and the device is still null that early, so the class initialiser
+     * failed and took the game down with it.
+     */
     public static void setVsync(boolean b) {
-        if(vsync != b) {
-            Drawer.shouldRecreate = true;
-            vsync = b;
-        }
+        if (vsync == b) return;
+        vsync = b;
+        if (device != null) Drawer.shouldRecreate = true;
     }
 
     public static VkQueue getPresentQueue() { return presentQueue; }

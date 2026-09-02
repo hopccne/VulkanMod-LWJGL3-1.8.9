@@ -48,7 +48,7 @@ public abstract class ShadowLodMixin {
         if (net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) {
             net.vulkanmod.vulkan.PerformanceProfiler.shadowEntryCalls.incrementAndGet();
         }
-        if (!net.vulkanmod.config.VulkanModConfig.shadows) {
+        if (!net.vulkanmod.config.VulkanModConfig.SHADOWS.value) {
             ci.cancel();
         }
     }
@@ -59,10 +59,12 @@ public abstract class ShadowLodMixin {
         if (net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) {
             net.vulkanmod.vulkan.PerformanceProfiler.shadowRenderCalls.incrementAndGet();
         }
-        if (!net.vulkanmod.config.VulkanModConfig.shadows) {
+        if (!net.vulkanmod.config.VulkanModConfig.SHADOWS.value) {
             ci.cancel();
             return;
         }
+
+        if (!net.vulkanmod.config.VulkanModConfig.ENTITY_SHADOW_FADE.value) return;
 
         float fogEnd = VRenderSystem.getShaderFogEnd();
         if (fogEnd <= 0) return;

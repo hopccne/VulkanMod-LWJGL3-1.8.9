@@ -19,6 +19,8 @@ public class SettingsKeyMixin {
     @Unique private boolean vulkanmodForcedShadowsOff = false;
     @Unique private boolean vulkanmodSavedEntityShadows = true;
     @Unique private int vulkanmodSavedAo = 2;
+    @Unique private boolean vulkanmodForcedFullbright = false;
+    @Unique private float vulkanmodSavedGamma = 0.0f;
 
     /** Ambient occlusion is baked into chunk meshes, so changing it means rebuilding them. */
     @Unique
@@ -46,7 +48,7 @@ public class SettingsKeyMixin {
         // The vanilla values are saved before being overridden and put back when this menu turns
         // shadows on again, so using this menu does not silently rewrite the video settings.
         if (mc.options != null) {
-            if (!net.vulkanmod.config.VulkanModConfig.shadows) {
+            if (!net.vulkanmod.config.VulkanModConfig.SHADOWS.value) {
                 if (!vulkanmodForcedShadowsOff) {
                     vulkanmodSavedEntityShadows = mc.options.entityShadows;
                     vulkanmodSavedAo = mc.options.ao;
@@ -63,10 +65,31 @@ public class SettingsKeyMixin {
             }
         }
 
+        // Fullbright rides on the brightness slider rather than on the light texture: the slider
+        // already feeds the lightmap the renderer samples, so pinning it high needs no new state
+        // and is undone exactly by putting the player's own value back.
+        if (mc.options != null) {
+            if (net.vulkanmod.config.VulkanModConfig.FULLBRIGHT.value) {
+                if (!vulkanmodForcedFullbright) {
+                    vulkanmodSavedGamma = mc.options.gamma;
+                    vulkanmodForcedFullbright = true;
+                }
+                mc.options.gamma = 100.0f;
+            } else if (vulkanmodForcedFullbright) {
+                mc.options.gamma = vulkanmodSavedGamma;
+                vulkanmodForcedFullbright = false;
+            }
+        }
+
+        // Right Shift toggles the menu, and this is the only place that decides so: handling the
+        // close inside the screen instead would see the very press that opened it, still queued in
+        // the keyboard buffer, and shut the menu in the same frame it appeared.
         boolean down = Keyboard.isKeyDown(Keyboard.KEY_RSHIFT);
         if (down && !vulkanmodKeyWasDown) {
-            // Only from in-game, so it cannot be opened over another screen or a text field.
-            if (mc.currentScreen == null && mc.world != null) {
+            if (mc.currentScreen instanceof VulkanModSettingsScreen) {
+                mc.openScreen(null);
+            } else if (mc.currentScreen == null && mc.world != null) {
+                // Only from in-game, so it cannot open over another screen or a text field.
                 mc.openScreen(new VulkanModSettingsScreen());
             }
         }

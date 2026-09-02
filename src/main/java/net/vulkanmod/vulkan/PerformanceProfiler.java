@@ -43,6 +43,13 @@ public class PerformanceProfiler {
     public static long drawFramePresentNs = 0;
     public static long drawFrameTotalNs = 0;
 
+    // Regions of the frame that had no timer at all, so their cost showed up only as the gap
+    // between a parent total and the sum of its children.
+    public static long framePrologueNs;
+    public static long transferFenceWaitNs;
+    public static long hzbPrepNs;
+    public static long drawPathTotalNs;
+
     // ── Per-draw timing (ns, accumulated over report interval) ──
     public static long drawCallCount = 0;
     public static long drawPersistentCount = 0;
@@ -228,15 +235,28 @@ public class PerformanceProfiler {
         // Frame lifecycle
         sb.append("║ FRAME LIFECYCLE (avg per frame, µs):\n");
         sb.append(String.format("║   initiateRenderPass: %8.1f µs\n", initiateRenderPassTotalNs / 1000.0 / fc));
+        sb.append(String.format("║     ├─ prologue:      %8.1f µs\n", framePrologueNs / 1000.0 / fc));
+        sb.append(String.format("║     ├─ transferWait:  %8.1f µs\n", transferFenceWaitNs / 1000.0 / fc));
         sb.append(String.format("║     ├─ fenceWait:     %8.1f µs\n", fenceWaitNs / 1000.0 / fc));
         sb.append(String.format("║     ├─ acquireImage:  %8.1f µs\n", acquireImageNs / 1000.0 / fc));
         sb.append(String.format("║     ├─ resetDescPool: %8.1f µs\n", resetDescriptorsNs / 1000.0 / fc));
         sb.append(String.format("║     └─ cmdBufSetup:   %8.1f µs\n", cmdBufferSetupNs / 1000.0 / fc));
         sb.append(String.format("║   endRenderPass:      %8.1f µs\n", endRenderPassNs / 1000.0 / fc));
         sb.append(String.format("║   drawFrame (submit): %8.1f µs\n", drawFrameTotalNs / 1000.0 / fc));
+        sb.append(String.format("║     ├─ hzbPrep:       %8.1f µs\n", hzbPrepNs / 1000.0 / fc));
         sb.append(String.format("║     ├─ queueSubmit:   %8.1f µs\n", drawFrameSubmitNs / 1000.0 / fc));
         sb.append(String.format("║     └─ present:       %8.1f µs\n", drawFramePresentNs / 1000.0 / fc));
         sb.append(String.format("║   TOTAL frame overhead:%7.1f µs\n", avgFrame_us));
+        // The whole per-draw path, from the vertex copy to vkCmdDrawIndexed. This is the cost that
+        // scales with draw count rather than with geometry, so it is what dominates a light scene.
+        sb.append(String.format("║   DRAW PATH (all draws): %6.1f µs/frame  (%.3f µs/draw)\n",
+                drawPathTotalNs / 1000.0 / fc,
+                dc > 0 ? drawPathTotalNs / 1000.0 / dc : 0.0));
+        sb.append(String.format("║     └─ uniforms+DS:   %8.1f µs/frame  (%.3f µs/draw)\n",
+                uploadBindAndDrawTotalNs / 1000.0 / fc,
+                dc > 0 ? uploadBindAndDrawTotalNs / 1000.0 / dc : 0.0));
+        sb.append(String.format("║     └─ vertexCopy:    %8.1f µs/frame  (%.1f KB/frame)\n",
+                vertexCopyNs / 1000.0 / fc, vertexCopyBytes / 1024.0 / fc));
 
         // Draw calls
         double drawsPerFrame = dc > 0 ? (double) dc / fc : 0;
@@ -271,7 +291,7 @@ public class PerformanceProfiler {
             if (rb > 0) sb.append(String.format("║     REBUILDS: %d total over %d distinct sections (%.2fx each)\n",
                     rb, distinct, distinct > 0 ? (double) rb / distinct : 0.0));
             sb.append(String.format("║     SHADOWS: %s -- entry calls %d, render calls %d\n",
-                    net.vulkanmod.config.VulkanModConfig.shadows ? "ON" : "OFF",
+                    net.vulkanmod.config.VulkanModConfig.SHADOWS.value ? "ON" : "OFF",
                     shadowEntryCalls.get(), shadowRenderCalls.get()));
             if (pendingTotal > 0) sb.append(String.format("║     PENDING QUEUE: %.1f%% of queued sections are on-screen (%d of %d)\n",
                     100.0 * pendingVisible / pendingTotal, pendingVisible, pendingTotal));
@@ -357,6 +377,12 @@ public class PerformanceProfiler {
             sb.append("║ GPU TIME:  unavailable (no timestamp samples)\n");
         }
 
+        String samples = ClientThreadSampler.report(14);
+        if (!samples.isEmpty()) {
+            sb.append("╠──────────────────────────────────────────────────────────────────╣\n");
+            sb.append(samples);
+        }
+
         sb.append("╚══════════════════════════════════════════════════════════════════╝");
 
         Initializer.LOGGER.info(sb.toString());
@@ -365,6 +391,7 @@ public class PerformanceProfiler {
     private static void reset() {
         frameCount = 0;
         fenceWaitNs = 0; acquireImageNs = 0; resetDescriptorsNs = 0; cmdBufferSetupNs = 0; initiateRenderPassTotalNs = 0;
+        framePrologueNs = 0; transferFenceWaitNs = 0; hzbPrepNs = 0; drawPathTotalNs = 0;
         endRenderPassNs = 0;
         drawFrameSubmitNs = 0; drawFramePresentNs = 0; drawFrameTotalNs = 0;
         drawCallCount = 0; drawPersistentCount = 0;
