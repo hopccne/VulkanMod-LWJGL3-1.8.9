@@ -35,9 +35,35 @@ public abstract class ShadowLodMixin {
     // Fade starts at 40% of fog distance, fully gone at 100%
     private static final float FADE_START_RATIO = 0.4f;
 
+    /**
+     * The shadow off switch.
+     *
+     * <p>It goes on method_1534, the public wrapper, not on renderShadow: the wrapper is what the
+     * dispatcher calls and where vanilla itself tests the entityShadows option, so cancelling here
+     * also skips the setup around the shadow rather than just the shadow itself.
+     */
+    @Inject(method = "method_1534", at = @At("HEAD"), cancellable = true)
+    private void onShadowEntry(Entity entity, double x, double y, double z,
+                               float darkness, float tickDelta, CallbackInfo ci) {
+        if (net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) {
+            net.vulkanmod.vulkan.PerformanceProfiler.shadowEntryCalls.incrementAndGet();
+        }
+        if (!net.vulkanmod.config.VulkanModConfig.shadows) {
+            ci.cancel();
+        }
+    }
+
     @Inject(method = "renderShadow", at = @At("HEAD"), cancellable = true)
     private void onRenderShadowHead(Entity entity, double x, double y, double z,
                                     float darkness, float tickDelta, CallbackInfo ci) {
+        if (net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) {
+            net.vulkanmod.vulkan.PerformanceProfiler.shadowRenderCalls.incrementAndGet();
+        }
+        if (!net.vulkanmod.config.VulkanModConfig.shadows) {
+            ci.cancel();
+            return;
+        }
+
         float fogEnd = VRenderSystem.getShaderFogEnd();
         if (fogEnd <= 0) return;
 

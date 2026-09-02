@@ -173,9 +173,20 @@ public class Vulkan {
     private static List<Long> swapChainImageViews;
     private static List<Long> swapChainFramebuffers;
 
-    private static long depthImage;
-    private static long depthImageMemory;
-    private static long depthImageView;
+    // One depth attachment per swapchain image.
+    //
+    // A single shared one was a race the moment anything read it: with several frames in flight,
+    // the hierarchical-Z pass would sample the same image a later frame is still writing. It went
+    // unnoticed only because depth was cleared at pass start and discarded at the end, so nobody
+    // ever looked at it.
+    private static long[] depthImages = new long[0];
+    private static long[] depthImageMemories = new long[0];
+    private static long[] depthImageViews = new long[0];
+
+    public static long getDepthImage(int frame) { return depthImages[frame % depthImages.length]; }
+    public static long getDepthImageView(int frame) { return depthImageViews[frame % depthImageViews.length]; }
+    public static int getDepthImageCount() { return depthImages.length; }
+    public static int getDepthFormat() { return findDepthFormat(); }
 
     private static long renderPass;
 
@@ -239,8 +250,7 @@ public class Vulkan {
 
 //        swapChainImageViews.forEach(imageView -> vkDestroyImageView(device, imageView, null));
 
-        MemoryManager.freeImage(depthImage, depthImageMemory);
-        vkDestroyImageView(device, depthImageView, null);
+        destroyDepthResources();
 
 //        vkDestroySwapchainKHR(device, swapChain, null);
 
@@ -657,10 +667,8 @@ public class Vulkan {
             depthAttachment.format(findDepthFormat());
             depthAttachment.samples(VK_SAMPLE_COUNT_1_BIT);
             depthAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
-            // NOTE: depth is discarded at the end of the pass. A hierarchical-Z occlusion pass
-            // would need this changed to VK_ATTACHMENT_STORE_OP_STORE, plus VK_IMAGE_USAGE_SAMPLED_BIT
-            // on the depth image and explicit layout transitions around the compute pass.
-            depthAttachment.storeOp(VK_ATTACHMENT_STORE_OP_DONT_CARE);
+            // Kept, not discarded: the hierarchical-Z pass reduces it into the depth pyramid.
+            depthAttachment.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
             depthAttachment.stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE);
             depthAttachment.stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE);
             depthAttachment.initialLayout(VK_IMAGE_LAYOUT_UNDEFINED);
@@ -702,34 +710,48 @@ public class Vulkan {
 
     private static void createDepthResources() {
 
-        try(MemoryStack stack = stackPush()) {
+        int count = swapChainImageViews.size();
+        depthImages = new long[count];
+        depthImageMemories = new long[count];
+        depthImageViews = new long[count];
 
-            int depthFormat = findDepthFormat();
+        int depthFormat = findDepthFormat();
 
-            LongBuffer pDepthImage = stack.mallocLong(1);
-            PointerBuffer pDepthImageMemory = stack.mallocPointer(1);
+        for (int i = 0; i < count; i++) {
+            try (MemoryStack stack = stackPush()) {
+                LongBuffer pDepthImage = stack.callocLong(1);
+                PointerBuffer pDepthImageMemory = stack.callocPointer(1);
 
-            MemoryManager.createImage(
-                    swapChainExtent.width(), swapChainExtent.height(), 1,
-                    depthFormat,
-                    VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                    pDepthImage,
-                    pDepthImageMemory);
+                // SAMPLED so the hierarchical-Z reduction can read the finished depth buffer.
+                MemoryManager.createImage(
+                        swapChainExtent.width(), swapChainExtent.height(), 1,
+                        depthFormat,
+                        VK_IMAGE_TILING_OPTIMAL,
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                        pDepthImage,
+                        pDepthImageMemory);
 
-            depthImage = pDepthImage.get(0);
-            depthImageMemory = pDepthImageMemory.get(0);
+                depthImages[i] = pDepthImage.get(0);
+                depthImageMemories[i] = pDepthImageMemory.get(0);
+                depthImageViews[i] = createImageView(depthImages[i], depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
 
-            depthImageView = createImageView(depthImage, depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
-
-            // Explicitly transitioning the depth image
-            VkCommandBuffer commandBuffer = beginImmediateCmd();
-            transitionImageLayout(commandBuffer, depthImage, depthFormat,
-                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
-            endImmediateCmd();
-
+                VkCommandBuffer commandBuffer = beginImmediateCmd();
+                transitionImageLayout(commandBuffer, depthImages[i], depthFormat,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
+                endImmediateCmd();
+            }
         }
+    }
+
+    private static void destroyDepthResources() {
+        for (int i = 0; i < depthImages.length; i++) {
+            MemoryManager.freeImage(depthImages[i], depthImageMemories[i]);
+            vkDestroyImageView(device, depthImageViews[i], null);
+        }
+        depthImages = new long[0];
+        depthImageMemories = new long[0];
+        depthImageViews = new long[0];
     }
 
     private static int findSupportedFormat(IntBuffer formatCandidates, int tiling, int features) {
@@ -755,16 +777,12 @@ public class Vulkan {
 
         throw new RuntimeException("Failed to find supported format");
     }
-
     private static int findDepthFormat() {
         return findSupportedFormat(
                 stackGet().ints(VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT),
                 VK_IMAGE_TILING_OPTIMAL,
                 VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
     }
-
-
-
     private static VkSurfaceFormatKHR chooseSwapSurfaceFormat(VkSurfaceFormatKHR.Buffer availableFormats) {
         List<VkSurfaceFormatKHR> list = availableFormats.stream().collect(java.util.stream.Collectors.toList());
 
@@ -784,7 +802,6 @@ public class Vulkan {
         if(flag) System.out.println("Non-optimal surface format.");
         return format;
     }
-
     private static int chooseSwapPresentMode(IntBuffer availablePresentModes) {
         if (vsync) return VK_PRESENT_MODE_FIFO_KHR;
 
@@ -801,7 +818,6 @@ public class Vulkan {
         if (hasImmediate) return VK_PRESENT_MODE_IMMEDIATE_KHR;
         return VK_PRESENT_MODE_FIFO_KHR;
     }
-
     private static VkExtent2D chooseSwapExtent(VkSurfaceCapabilitiesKHR capabilities) {
 
         if(capabilities.currentExtent().width() != UINT32_MAX) {
@@ -823,11 +839,9 @@ public class Vulkan {
 
         return actualExtent;
     }
-
     private static int clamp(int min, int max, int value) {
         return Math.max(min, Math.min(max, value));
     }
-
     public static long createImageView(long image, int format, int aspectFlags, int mipLevels) {
 
         try(MemoryStack stack = stackPush()) {
@@ -864,7 +878,6 @@ public class Vulkan {
 
         return viewport;
     }
-
     public static VkRect2D.Buffer scissor(MemoryStack stack) {
         VkRect2D.Buffer scissor = VkRect2D.callocStack(1, stack);
         scissor.offset(VkOffset2D.callocStack(stack).set(0, 0));
@@ -879,7 +892,7 @@ public class Vulkan {
 
         try(MemoryStack stack = stackPush()) {
 
-            LongBuffer attachments = stack.longs(VK_NULL_HANDLE, depthImageView);
+            LongBuffer attachments = stack.longs(VK_NULL_HANDLE, VK_NULL_HANDLE);
             //attachments = stack.mallocLong(1);
             LongBuffer pFramebuffer = stack.mallocLong(1);
 
@@ -891,9 +904,11 @@ public class Vulkan {
             framebufferInfo.height(swapChainExtent.height());
             framebufferInfo.layers(1);
 
-            for(long imageView : swapChainImageViews) {
+            for(int fbIndex = 0; fbIndex < swapChainImageViews.size(); fbIndex++) {
+                long imageView = swapChainImageViews.get(fbIndex);
 
                 attachments.put(0, imageView);
+                attachments.put(1, depthImageViews[fbIndex]);
 
                 framebufferInfo.pAttachments(attachments);
 

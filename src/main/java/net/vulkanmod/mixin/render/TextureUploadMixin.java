@@ -30,9 +30,8 @@ public class TextureUploadMixin {
 
     /**
      * Animated sprite frames. This is the mipmap upload path -- it writes a sub-rectangle of the
-     * currently bound texture, which for animations is the block atlas. Only mip 0 is mirrored;
-     * the Vulkan copy of the atlas is not mipmapped (the atlas has alpha holes, so
-     * GLTextureCache skips mipmaps for it).
+     * currently bound texture, which for animations is the block atlas. All the levels
+     * Minecraft supplies are mirrored, so distant animated blocks stay in step with near ones.
      */
     @Inject(method = "method_7027", at = @At("RETURN"))
     private static void onUploadMipmap(int[][] data, int width, int height, int xOffset, int yOffset,
@@ -45,7 +44,7 @@ public class TextureUploadMixin {
         // per-sprite visibility plumbed through the chunk builder.
         if (!Drawer.getInstance().isRenderPassActive()) return;
 
-        GLTextureCache.uploadSubRegion(VRenderSystem.getBoundTextureId(), data[0],
+        GLTextureCache.uploadSubRegion(VRenderSystem.getBoundTextureId(), data,
                 width, height, xOffset, yOffset);
     }
 }

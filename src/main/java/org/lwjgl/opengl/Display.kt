@@ -272,8 +272,13 @@ object Display {
 
     @JvmStatic
     fun setVSyncEnabled(enabled: Boolean) {
-        // glfwSwapInterval is OpenGL-only; skip in Vulkan mode
-        if (!vulkanMode) {
+        if (vulkanMode) {
+            // glfwSwapInterval only affects an OpenGL context. In Vulkan the equivalent is the
+            // swapchain present mode, so the setting has to be handed to the renderer -- without
+            // this the game's vsync option did nothing at all and presentation always ran in
+            // whichever mode the swapchain happened to pick.
+            net.vulkanmod.vulkan.Vulkan.setVsync(enabled)
+        } else {
             GLFW.glfwSwapInterval(if (enabled) 1 else 0)
         }
     }

@@ -4,7 +4,9 @@ import net.minecraft.client.render.block.BlockModelRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.BitSet;
 
@@ -29,6 +31,42 @@ public class BlockModelRendererMixin {
 
     @Unique
     private static final ThreadLocal<BitSet> VULKANMOD_BIT_SET = ThreadLocal.withInitial(() -> new BitSet(3));
+
+    /**
+     * Times the meshing of one block, so the cost of the quad emission path can be compared
+     * against the frame budget before anything in it is rewritten.
+     */
+    @Unique private static final ThreadLocal<long[]> VULKANMOD_START = ThreadLocal.withInitial(() -> new long[1]);
+
+    @Inject(method = {"renderSmooth", "renderFlat"}, at = @At("HEAD"))
+    private void vulkanmodMeshStart(net.minecraft.world.BlockView view, net.minecraft.client.render.model.BakedModel model,
+                                    net.minecraft.block.Block block, net.minecraft.util.math.BlockPos pos,
+                                    net.minecraft.client.render.BufferBuilder buffer, boolean cull,
+                                    CallbackInfoReturnable<Boolean> cir) {
+        if (net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) VULKANMOD_START.get()[0] = System.nanoTime();
+    }
+
+    @Inject(method = "renderSmooth", at = @At("RETURN"))
+    private void vulkanmodMeshEndSmooth(net.minecraft.world.BlockView view, net.minecraft.client.render.model.BakedModel model,
+                                        net.minecraft.block.Block block, net.minecraft.util.math.BlockPos pos,
+                                        net.minecraft.client.render.BufferBuilder buffer, boolean cull,
+                                        CallbackInfoReturnable<Boolean> cir) {
+        if (!net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) return;
+        net.vulkanmod.vulkan.PerformanceProfiler.meshSmoothNs
+                .addAndGet(System.nanoTime() - VULKANMOD_START.get()[0]);
+        net.vulkanmod.vulkan.PerformanceProfiler.meshSmoothBlocks.incrementAndGet();
+    }
+
+    @Inject(method = {"renderSmooth", "renderFlat"}, at = @At("RETURN"))
+    private void vulkanmodMeshEnd(net.minecraft.world.BlockView view, net.minecraft.client.render.model.BakedModel model,
+                                  net.minecraft.block.Block block, net.minecraft.util.math.BlockPos pos,
+                                  net.minecraft.client.render.BufferBuilder buffer, boolean cull,
+                                  CallbackInfoReturnable<Boolean> cir) {
+        if (!net.vulkanmod.vulkan.PerformanceProfiler.ENABLED) return;
+        net.vulkanmod.vulkan.PerformanceProfiler.meshBuildNs
+                .addAndGet(System.nanoTime() - VULKANMOD_START.get()[0]);
+        net.vulkanmod.vulkan.PerformanceProfiler.meshBuildBlocks.incrementAndGet();
+    }
 
     @Redirect(method = "renderSmooth", at = @At(value = "NEW", target = "(I)Ljava/util/BitSet;"))
     private BitSet reuseSmoothBitSet(int nbits) {

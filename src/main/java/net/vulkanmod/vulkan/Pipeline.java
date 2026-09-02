@@ -97,6 +97,14 @@ public class Pipeline {
      */
     private boolean instancedChunkOffset = false;
 
+    /** Fixed 16-byte terrain layout, described by hand rather than from a VertexFormat. */
+    private boolean compressedTerrain = false;
+
+    public boolean isCompressedTerrain() { return compressedTerrain; }
+
+    /** Byte stride of the compressed terrain vertex. */
+    public static final int COMPRESSED_TERRAIN_STRIDE = 16;
+
     public boolean hasInstancedChunkOffset() { return instancedChunkOffset; }
 
     /** Byte stride of the instance-rate chunk offset binding (vec3, padded to 16). */
@@ -149,8 +157,15 @@ public class Pipeline {
             // ===> VERTEX STAGE <===
             VkPipelineVertexInputStateCreateInfo vertexInputInfo = VkPipelineVertexInputStateCreateInfo.callocStack(stack);
             vertexInputInfo.sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
-            vertexInputInfo.pVertexBindingDescriptions(getBindingDescription(vertexFormat, this.instancedChunkOffset));
-            vertexInputInfo.pVertexAttributeDescriptions(getAttributeDescriptions(vertexFormat, this.instancedChunkOffset));
+            if (this.compressedTerrain) {
+                vertexInputInfo.pVertexBindingDescriptions(
+                        compressedTerrainBindings(this.instancedChunkOffset));
+                vertexInputInfo.pVertexAttributeDescriptions(
+                        compressedTerrainAttributes(this.instancedChunkOffset));
+            } else {
+                vertexInputInfo.pVertexBindingDescriptions(getBindingDescription(vertexFormat, this.instancedChunkOffset));
+                vertexInputInfo.pVertexAttributeDescriptions(getAttributeDescriptions(vertexFormat, this.instancedChunkOffset));
+            }
 
             // ===> ASSEMBLY STAGE <===
             VkPipelineInputAssemblyStateCreateInfo inputAssembly = VkPipelineInputAssemblyStateCreateInfo.callocStack(stack);
@@ -266,6 +281,7 @@ public class Pipeline {
         JsonArray jsonSamplers = JsonHelper.getArray(jsonObject, "samplers", (JsonArray)null);
         JsonArray jsonPushConstants = JsonHelper.getArray(jsonObject, "PushConstants", (JsonArray)null);
         this.instancedChunkOffset = JsonHelper.getBoolean(jsonObject, "instancedChunkOffset", false);
+        this.compressedTerrain = "compressed_terrain".equals(JsonHelper.getString(jsonObject, "vertexLayout", ""));
 
         int bindingsSize = 0;
 
@@ -425,6 +441,33 @@ public class Pipeline {
     public long createDescriptorSets(VkCommandBuffer commandBuffer, int frame, UniformBuffers uniformBuffers) {
         DescriptorSetsUnit dsUnit = new DescriptorSetsUnit(commandBuffer, frame, uniformBuffers);
         return dsUnit.descriptorSet;
+    }
+
+    private static VkVertexInputBindingDescription.Buffer compressedTerrainBindings(boolean instanced) {
+        VkVertexInputBindingDescription.Buffer b =
+                VkVertexInputBindingDescription.callocStack(instanced ? 2 : 1);
+        b.get(0).binding(0).stride(COMPRESSED_TERRAIN_STRIDE).inputRate(VK_VERTEX_INPUT_RATE_VERTEX);
+        if (instanced) {
+            b.get(1).binding(1).stride(CHUNK_OFFSET_STRIDE).inputRate(VK_VERTEX_INPUT_RATE_INSTANCE);
+        }
+        return b;
+    }
+
+    private static VkVertexInputAttributeDescription.Buffer compressedTerrainAttributes(boolean instanced) {
+        VkVertexInputAttributeDescription.Buffer a =
+                VkVertexInputAttributeDescription.callocStack(instanced ? 4 : 3);
+
+        // xyz position plus the packed light, read as one ivec4.
+        a.get(0).binding(0).location(0).format(VK_FORMAT_R16G16B16A16_SINT).offset(0);
+        // Colour, straight from the four bytes Minecraft already had.
+        a.get(1).binding(0).location(1).format(VK_FORMAT_R8G8B8A8_UNORM).offset(12);
+        // Texture coordinates, normalised from uint16.
+        a.get(2).binding(0).location(2).format(VK_FORMAT_R16G16_UNORM).offset(8);
+
+        if (instanced) {
+            a.get(3).binding(1).location(5).format(VK_FORMAT_R32G32B32_SFLOAT).offset(0);
+        }
+        return a.rewind();
     }
 
     private static VkVertexInputBindingDescription.Buffer getBindingDescription(VertexFormat vertexFormat,

@@ -46,6 +46,28 @@ public class StagingBuffer extends Buffer{
         usedBytes += size;
     }
 
+    /**
+     * Reserves {@code size} bytes and returns their offset, for callers that can generate their
+     * data straight into mapped memory. Saves building the data in a scratch buffer and then
+     * memcpy'ing it in -- for chunk meshes that is a second full pass over the whole mesh.
+     *
+     * @return the byte offset to write at, or -1 when the buffer is not host mapped.
+     */
+    public int reserve(int size) {
+        if (size > this.bufferSize - this.usedBytes) {
+            resizeBuffer((int) (this.bufferSize + size) * 2);
+        }
+        if (this.mappedBuf == null) return -1;
+
+        offset = usedBytes;
+        usedBytes += size;
+        return (int) offset;
+    }
+
+    public ByteBuffer getMapped() {
+        return this.mappedBuf;
+    }
+
     private void resizeBuffer(int newSize) {
         //TODO
         MemoryManager.addToFreeable(this);

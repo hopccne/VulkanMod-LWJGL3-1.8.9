@@ -35,6 +35,21 @@ public class ChunkArena {
     /** Frames a freed slot is quarantined before reuse, so in-flight draws finish reading it. */
     private static final int RETIRE_FRAMES = 3;
 
+    /**
+     * Region compaction. OFF by default -- it still corrupts geometry.
+     *
+     * <p>Quarantining the vacated range is not enough. The destination is computed by walking the
+     * live slots and summing their capacities from zero, so it can land on top of a range that is
+     * still in quarantine -- memory the GPU is reading for a frame in flight. The copy then
+     * overwrites another chunk's vertices mid-frame, which is what put stretched planes and
+     * floating geometry back on screen.
+     *
+     * <p>Making this safe needs the destination picked from ranges that are free <em>and</em> out
+     * of quarantine, not from a running offset. Until then it stays off; the cost is a larger
+     * arena, not a broken frame.
+     */
+    private static final boolean COMPACTION = Boolean.getBoolean("vulkanmod.arenacompaction");
+
     public static ChunkArena forStride(int stride) {
         ChunkArena arena = ARENAS.get(stride);
         if (arena == null) {
@@ -69,18 +84,22 @@ public class ChunkArena {
         final VertexBuffer buffer;
         final int capacityVertices;
         final List<Range> freeList = new ArrayList<>();
+        /** Live slots, kept ordered by baseVertex so compaction can walk them. */
+        final List<Slot> slots = new ArrayList<>();
+        int freeVertices;
 
         Region(int stride, int capacityVertices) {
             this.capacityVertices = capacityVertices;
             this.buffer = new VertexBuffer(capacityVertices * stride, MemoryTypes.GPU_MEM);
             this.freeList.add(new Range(0, capacityVertices));
+            this.freeVertices = capacityVertices;
         }
     }
 
     public static class Slot {
         final Region region;
         /** Index of the first vertex within the region: the value to pass as vertexOffset. */
-        public final int baseVertex;
+        public int baseVertex;
         public final int vertexCapacity;
         /** Vertices actually written; may be less than the capacity after a smaller rebuild. */
         public int vertexCount;
@@ -177,10 +196,89 @@ public class ChunkArena {
 
                 liveSlots++;
                 usedVertices += vertexCount;
+                region.freeVertices -= request;
+                insertSlotOrdered(region, slot);
                 return slot;
             }
         }
         return null;
+    }
+
+    private static void insertSlotOrdered(Region region, Slot slot) {
+        int i = 0;
+        while (i < region.slots.size() && region.slots.get(i).baseVertex < slot.baseVertex) i++;
+        region.slots.add(i, slot);
+    }
+
+    /**
+     * Slides one slot down into the gap in front of it, once per frame per region.
+     *
+     * <p>Freed slots coalesce, but a region can still end up with its live meshes spread across
+     * holes that no single new mesh fits into, so the arena adds a region it did not need. This
+     * is OptiFine's VboRegion approach: bound the work at one move per frame rather than
+     * compacting everything at once, and only start when a region is more than a tenth wasted.
+     *
+     * <p>Moves are skipped when source and destination would overlap, since a buffer copy onto
+     * itself is undefined; that slot is simply left for a later pass.
+     */
+    private void compactOne(Region region) {
+        if (!COMPACTION) return;
+        if (region.slots.isEmpty()) return;
+        if (region.freeVertices * 10 < region.capacityVertices) return; // under 10% wasted
+
+        int expected = 0;
+        for (int i = 0; i < region.slots.size(); i++) {
+            Slot slot = region.slots.get(i);
+            if (slot.baseVertex == expected) {
+                expected += slot.vertexCapacity;
+                continue;
+            }
+
+            int gap = slot.baseVertex - expected;
+            if (gap <= 0 || slot.vertexCapacity > gap) return; // would overlap; try again later
+
+            region.buffer.copyWithin((long) slot.baseVertex * stride,
+                    (long) expected * stride,
+                    (long) slot.vertexCapacity * stride);
+
+            // The vacated range goes through the same quarantine a free does. Releasing it
+            // straight away handed it to the next allocation while draws recorded for the
+            // frames still in flight were reading it, which tore geometry into shards.
+            quarantineRange(region, slot.baseVertex, slot.vertexCapacity);
+            slot.baseVertex = expected;
+            takeRange(region, expected, slot.vertexCapacity);
+            region.slots.remove(i);
+            insertSlotOrdered(region, slot);
+            return; // one move per frame
+        }
+    }
+
+    /** Holds a range out of circulation until the frames that may still read it have retired. */
+    private void quarantineRange(Region region, int start, int length) {
+        Slot placeholder = new Slot(region, start, length);
+        retiring.add(placeholder);
+        retiringAt.add(frameCounter + RETIRE_FRAMES);
+    }
+
+    private void takeRange(Region region, int start, int length) {
+        List<Range> freeList = region.freeList;
+        for (int i = 0; i < freeList.size(); i++) {
+            Range r = freeList.get(i);
+            if (start < r.start || start + length > r.start + r.length) continue;
+
+            int tailStart = start + length;
+            int tailLength = r.start + r.length - tailStart;
+            if (start == r.start) {
+                r.start = tailStart;
+                r.length = tailLength;
+                if (r.length == 0) freeList.remove(i);
+            } else {
+                r.length = start - r.start;
+                if (tailLength > 0) freeList.add(i + 1, new Range(tailStart, tailLength));
+            }
+            region.freeVertices -= length;
+            return;
+        }
     }
 
     /** Queues a slot for reuse once the GPU can no longer be reading it. */
@@ -190,10 +288,12 @@ public class ChunkArena {
         retiringAt.add(frameCounter + RETIRE_FRAMES);
         liveSlots--;
         usedVertices -= slot.vertexCount;
+        slot.region.slots.remove(slot);
     }
 
     private void tick() {
         frameCounter++;
+        for (int i = 0; i < regions.size(); i++) compactOne(regions.get(i));
         for (int i = retiring.size() - 1; i >= 0; i--) {
             if (retiringAt.get(i) <= frameCounter) {
                 release(retiring.remove(i));
@@ -203,9 +303,12 @@ public class ChunkArena {
     }
 
     private void release(Slot slot) {
-        List<Range> freeList = slot.region.freeList;
-        int start = slot.baseVertex;
-        int length = slot.vertexCapacity;
+        releaseRange(slot.region, slot.baseVertex, slot.vertexCapacity);
+    }
+
+    private static void releaseRange(Region region, int start, int length) {
+        List<Range> freeList = region.freeList;
+        region.freeVertices += length;
 
         // Insert sorted, then coalesce with the neighbours so the region does not fragment.
         int i = 0;
@@ -230,5 +333,10 @@ public class ChunkArena {
 
     public void upload(Slot slot, ByteBuffer data) {
         slot.region.buffer.uploadAt((long) slot.baseVertex * stride, data);
+    }
+
+    /** Uploads a mesh written straight into staging memory, avoiding a scratch buffer. */
+    public boolean uploadGenerated(Slot slot, int byteSize, VertexBuffer.Generator generator) {
+        return slot.region.buffer.uploadGenerated((long) slot.baseVertex * stride, byteSize, generator);
     }
 }

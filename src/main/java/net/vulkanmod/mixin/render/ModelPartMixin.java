@@ -73,6 +73,12 @@ public class ModelPartMixin {
             GlStateManager.popMatrix();
         }
 
+        // Undo the offset applied at the top. Minecraft's render() ends with exactly this and
+        // the mixin was missing it: with no push/pop around the offset in two of the three
+        // branches, every part with a non-zero offset leaked its translation into the matrix,
+        // permanently and cumulatively. That was the software matrix stack's drift from GL.
+        GlStateManager.translatef(-this.offsetX, -this.offsetY, -this.offsetZ);
+
         ci.cancel();
     }
 

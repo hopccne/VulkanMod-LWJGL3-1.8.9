@@ -61,6 +61,37 @@ public class VulkanImage {
         }
     }
 
+    /**
+     * Creates an image with a mip chain that the caller fills level by level.
+     *
+     * <p>Used for Minecraft's block atlas: Minecraft generates its own mip levels with an
+     * alpha-aware filter, and those are what has to reach Vulkan. Letting {@link #generateMipmaps()}
+     * build them with a plain linear blit averages transparent and opaque texels together, which
+     * makes alpha-tested geometry (grass, leaves, glass) dissolve at distance -- the reason
+     * mipmaps had been disabled for the atlas entirely.
+     */
+    public static VulkanImage createWithMipLevels(int mipLevels, int width, int height,
+                                                  int formatSize, boolean blur, boolean clamp) {
+        return new VulkanImage(mipLevels, width, height, formatSize, blur, clamp);
+    }
+
+    /** Uploads one pre-computed mip level. */
+    public void uploadMipLevel(int level, int levelWidth, int levelHeight, ByteBuffer data) {
+        if (level < 0 || level >= mipLevels || levelWidth <= 0 || levelHeight <= 0) return;
+
+        commandBuffer = TransferQueue.beginCommands();
+        transferDstLayout();
+
+        StagingBuffer stagingBuffer = Vulkan.getStagingBuffer(Drawer.getCurrentFrame());
+        int size = levelWidth * levelHeight * formatSize;
+        stagingBuffer.copyBuffer(size, data);
+
+        copyBufferToImage(stagingBuffer.getBufferId(), id, level, levelWidth, levelHeight, 0, 0,
+                (int) stagingBuffer.getOffset(), 0, 0);
+    }
+
+    public int getMipLevels() { return mipLevels; }
+
     public VulkanImage(int mipLevels, int width, int height, int formatSize, boolean blur, boolean clamp) {
         this.mipLevels = mipLevels;
         this.width = width;

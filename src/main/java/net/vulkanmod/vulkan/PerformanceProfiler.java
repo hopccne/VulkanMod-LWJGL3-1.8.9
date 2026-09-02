@@ -57,6 +57,19 @@ public class PerformanceProfiler {
     public static int mvpCacheMisses = 0;
     public static long glGetFloatvNs = 0;
     public static long glReadbackCount = 0;
+
+    // Chunk meshing, accumulated across the worker threads that build sections.
+    public static final java.util.concurrent.atomic.AtomicLong meshBuildNs = new java.util.concurrent.atomic.AtomicLong();
+    public static final java.util.concurrent.atomic.AtomicLong meshBuildBlocks = new java.util.concurrent.atomic.AtomicLong();
+    public static final java.util.concurrent.atomic.AtomicLong meshSmoothNs = new java.util.concurrent.atomic.AtomicLong();
+    public static final java.util.concurrent.atomic.AtomicLong meshSmoothBlocks = new java.util.concurrent.atomic.AtomicLong();
+    public static final java.util.concurrent.atomic.AtomicLong chunkRebuilds = new java.util.concurrent.atomic.AtomicLong();
+    public static final java.util.concurrent.atomic.AtomicLong shadowEntryCalls = new java.util.concurrent.atomic.AtomicLong();
+    public static final java.util.concurrent.atomic.AtomicLong shadowRenderCalls = new java.util.concurrent.atomic.AtomicLong();
+    public static long pendingVisible = 0;
+    public static long pendingTotal = 0;
+    public static final java.util.Set<String> chunkRebuildPositions =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     public static long matrixMultiplyNs = 0;
 
     // Texture sync
@@ -243,6 +256,26 @@ public class PerformanceProfiler {
                     (double) Drawer.indirectCmdTotal / fc, (double) Drawer.indirectFlushCount / fc));
         }
         sb.append(String.format("║   VB mixin draws:    %.1f µs avg/frame\n", vbMixinDrawTotalNs / 1000.0 / fc));
+        long mbNs = meshBuildNs.get(), mbBlocks = meshBuildBlocks.get();
+        if (mbBlocks > 0) {
+            sb.append(String.format("║   CHUNK MESHING (worker threads): %.1f ms total, %d blocks, %.0f ns/block\n",
+                    mbNs / 1e6, mbBlocks, (double) mbNs / mbBlocks));
+            sb.append(String.format("║     -> %.1f µs of worker time per rendered frame\n", mbNs / 1000.0 / fc));
+            long smNs = meshSmoothNs.get(), smBlocks = meshSmoothBlocks.get();
+            long flNs = mbNs - smNs, flBlocks = mbBlocks - smBlocks;
+            if (smBlocks > 0) sb.append(String.format("║     smooth (AO): %6d blocks, %.0f ns/block (%.0f%% of meshing)\n",
+                    smBlocks, (double) smNs / smBlocks, 100.0 * smNs / mbNs));
+            if (flBlocks > 0) sb.append(String.format("║     flat:        %6d blocks, %.0f ns/block\n",
+                    flBlocks, (double) flNs / flBlocks));
+            long rb = chunkRebuilds.get(); int distinct = chunkRebuildPositions.size();
+            if (rb > 0) sb.append(String.format("║     REBUILDS: %d total over %d distinct sections (%.2fx each)\n",
+                    rb, distinct, distinct > 0 ? (double) rb / distinct : 0.0));
+            sb.append(String.format("║     SHADOWS: %s -- entry calls %d, render calls %d\n",
+                    net.vulkanmod.config.VulkanModConfig.shadows ? "ON" : "OFF",
+                    shadowEntryCalls.get(), shadowRenderCalls.get()));
+            if (pendingTotal > 0) sb.append(String.format("║     PENDING QUEUE: %.1f%% of queued sections are on-screen (%d of %d)\n",
+                    100.0 * pendingVisible / pendingTotal, pendingVisible, pendingTotal));
+        }
 
         if (dc > 0) {
             // Per-draw breakdown
@@ -337,6 +370,11 @@ public class PerformanceProfiler {
         drawCallCount = 0; drawPersistentCount = 0;
         tessellatorDrawTotalNs = 0; vbMixinDrawTotalNs = 0;
         calculateMVPNs = 0; mvpCacheHits = 0; mvpCacheMisses = 0; glGetFloatvNs = 0; matrixMultiplyNs = 0;
+        meshBuildNs.set(0); meshBuildBlocks.set(0);
+        meshSmoothNs.set(0); meshSmoothBlocks.set(0);
+        chunkRebuilds.set(0); chunkRebuildPositions.clear();
+        pendingVisible = 0; pendingTotal = 0;
+        shadowEntryCalls.set(0); shadowRenderCalls.set(0);
         textureSyncNs = 0; lightmapSyncNs = 0; textureSyncCacheHits = 0; textureSyncGlReads = 0;
         pipelineLookupNs = 0;
         bindPipelineNs = 0; pipelineBindSkips = 0; pipelineBindCalls = 0;

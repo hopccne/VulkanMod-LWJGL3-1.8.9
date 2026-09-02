@@ -85,6 +85,33 @@ public class VertexBuffer extends Buffer {
                 this.id, dstOffset, size);
     }
 
+    /** Writes {@code size} bytes generated directly into staging memory, skipping a copy. */
+    public boolean uploadGenerated(long dstOffset, int size, Generator generator) {
+        if (size <= 0) return true;
+        if (dstOffset + size > this.bufferSize) return false;
+
+        StagingBuffer stagingBuffer = Vulkan.getStagingBuffer(Drawer.getCurrentFrame());
+        int stagingOffset = stagingBuffer.reserve(size);
+        if (stagingOffset < 0) return false;
+
+        generator.generate(stagingBuffer.getMapped(), stagingOffset);
+
+        Vulkan.copyStagingtoLocalBuffer(stagingBuffer.getBufferId(), stagingOffset,
+                this.id, dstOffset, size);
+        return true;
+    }
+
+    /** Fills {@code size} bytes of {@code dst} starting at {@code base}. */
+    public interface Generator {
+        void generate(ByteBuffer dst, int base);
+    }
+
+    /** Moves a range inside this buffer. Caller guarantees the ranges do not overlap. */
+    public void copyWithin(long srcOffset, long dstOffset, long size) {
+        if (size <= 0) return;
+        Vulkan.copyStagingtoLocalBuffer(this.id, srcOffset, this.id, dstOffset, size);
+    }
+
     /** Copies the first {@code size} bytes of {@code src} into this buffer at offset 0. */
     public void copyFrom(VertexBuffer src, long size) {
         if (size <= 0) return;

@@ -40,6 +40,16 @@ public class VRenderSystem {
     // Software matrix stack — eliminates glGetFloatv GPU-CPU sync
     private static final int GL_MODELVIEW = 0x1700;
     private static final int GL_PROJECTION = 0x1701;
+    /**
+     * The texture matrix mode.
+     *
+     * <p>It needs a stack of its own. Everything here used to treat "not projection" as
+     * modelview, so the enchantment glint -- which switches to GL_TEXTURE, pushes, scales the
+     * texture matrix and pops, twice per item -- was scaling and push/popping the software
+     * <em>modelview</em> instead. That is what made the software stack diverge from GL and forced
+     * the per-chunk glGetFloatv fallback, thousands of readbacks every frame.
+     */
+    private static final int GL_TEXTURE = 0x1702;
     private static int currentMatrixMode = GL_MODELVIEW;
     private static final Matrix4f currentModelView = new Matrix4f();
     private static final Matrix4f currentProjection = new Matrix4f();
@@ -209,6 +219,17 @@ public class VRenderSystem {
         glMatrixReadBuf.clear();
         GL11.glGetFloatv(0x0BA6, glMatrixReadBuf); // GL_MODELVIEW_MATRIX
         currentModelView.set(glMatrixReadBuf);
+
+        // Re-anchor the stack depth, not just the value.
+        //
+        // Called from setupTerrain and renderEntities, both outside any push/pop pair. Syncing
+        // only the matrix left the depth free to drift: one unbalanced push earlier in the frame
+        // and every later popMatrix restored a matrix saved at the wrong nesting level. During
+        // renderLayer -- which pushes and pops around every chunk -- that surfaced as the stack
+        // handing back an item matrix (a bare 1/256 scale, no camera rotation) instead of the
+        // camera's. Resetting here makes the pops that follow line up with GL's.
+        mvPoolIdx = 0;
+
         markDirty();
     }
 
@@ -236,6 +257,21 @@ public class VRenderSystem {
 
     public static void invalidateCameraMvp() { cameraMvpValid = false; }
 
+    private static final ByteBuffer cameraMvpBytes = MemoryUtil.memAlloc(16 * 4);
+
+    /**
+     * The camera matrix (P * V) as raw bytes, or null when it has not been baked yet.
+     *
+     * <p>The occlusion cull needs this one rather than {@link #getMVP()}: the chunk offsets it
+     * reads are already camera-relative translations, so a matrix with a chunk translation folded
+     * in would apply that translation twice.
+     */
+    public static ByteBuffer getCameraMvpBytes() {
+        if (!cameraMvpValid) return null;
+        cameraMvpTemp.get(cameraMvpBytes.asFloatBuffer());
+        return cameraMvpBytes;
+    }
+
     /**
      * Chunk draw setup for the push-constant path.
      *
@@ -255,13 +291,17 @@ public class VRenderSystem {
      * it was not the whole story: relying on the software value still put the world off to one
      * side, so something else diverges and I have not identified it.
      *
-     * <p>-Dvulkanmod.softwarematrix=true opts into using it (one GL readback per frame instead of
-     * thousands). -Dvulkanmod.matrixdebug=true checks the software value against GL on *every*
-     * call and logs the first divergence with a stack trace -- which is what is needed to find
-     * the remaining cause, rather than another guess.
+     * <p>The cause of the drift was the matrix mode: everything treated "not projection" as
+     * modelview, so the enchantment glint's GL_TEXTURE push/scale/pop landed on the software
+     * modelview. With GL_TEXTURE given its own stack, matrixdebug -- which checks against GL on
+     * every call -- reports no divergence at all, so the stack is trusted by default and the
+     * per-chunk readback is gone.
+     *
+     * <p>-Dvulkanmod.nosoftwarematrix=true forces the old readback path.
+     * -Dvulkanmod.matrixdebug=true re-runs the per-call comparison.
      */
     private static boolean softwareStackTrusted =
-            Boolean.getBoolean("vulkanmod.softwarematrix");
+            !Boolean.getBoolean("vulkanmod.nosoftwarematrix");
     private static final boolean MATRIX_DEBUG = Boolean.getBoolean("vulkanmod.matrixdebug");
     private static boolean divergenceReported = false;
     private static final Matrix4f validationTemp = new Matrix4f();
@@ -357,8 +397,14 @@ public class VRenderSystem {
     // --- Software matrix stack operations ---
 
     private static Matrix4f currentMatrix() {
-        return currentMatrixMode == GL_PROJECTION ? currentProjection : currentModelView;
+        if (currentMatrixMode == GL_PROJECTION) return currentProjection;
+        if (currentMatrixMode == GL_TEXTURE) return currentTexture;
+        return currentModelView;
     }
+
+    private static final Matrix4f currentTexture = new Matrix4f();
+    private static Matrix4f[] texPoolArr = newMatrixArray(16);
+    private static int texPoolIdx = 0;
 
     public static void matrixMode(int mode) {
         // When LEAVING GL_PROJECTION, sync from GL to catch gluPerspective
@@ -401,7 +447,11 @@ public class VRenderSystem {
     private static final Matrix4f multMatrixTemp = new Matrix4f();
 
     public static void pushMatrix() {
-        if (currentMatrixMode == GL_PROJECTION) {
+        if (currentMatrixMode == GL_TEXTURE) {
+            if (texPoolIdx == texPoolArr.length) texPoolArr = growMatrixArray(texPoolArr);
+            texPoolArr[texPoolIdx].set(currentTexture);
+            texPoolIdx++;
+        } else if (currentMatrixMode == GL_PROJECTION) {
             if (projPoolIdx == projPoolArr.length) projPoolArr = growMatrixArray(projPoolArr);
             projPoolArr[projPoolIdx].set(currentProjection);
             projPoolIdx++;
@@ -413,7 +463,12 @@ public class VRenderSystem {
     }
 
     public static void popMatrix() {
-        if (currentMatrixMode == GL_PROJECTION) {
+        if (currentMatrixMode == GL_TEXTURE) {
+            if (texPoolIdx > 0) {
+                texPoolIdx--;
+                currentTexture.set(texPoolArr[texPoolIdx]);
+            }
+        } else if (currentMatrixMode == GL_PROJECTION) {
             if (projPoolIdx > 0) {
                 projPoolIdx--;
                 currentProjection.set(projPoolArr[projPoolIdx]);

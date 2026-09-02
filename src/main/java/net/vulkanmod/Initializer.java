@@ -18,6 +18,8 @@ public class Initializer implements ClientModInitializer {
     public void onInitializeClient() {
         LOGGER.info("== VulkanMod 1.8.9 ==");
 
+        net.vulkanmod.config.VulkanModConfig.load();
+
         // Set vulkanMode BEFORE Display.create() is called (which happens in initializeGame).
         // This makes the main window use GLFW_NO_API so Vulkan surface creation works.
         Display.setVulkanMode(true);

@@ -68,6 +68,16 @@ dependencies {
     runtimeOnly "org.lwjgl:lwjgl-openal::$lwjglNatives"
     runtimeOnly "org.lwjgl:lwjgl-opengl::$lwjglNatives"
     
+    // LWJGL2's GLU, used by MC's TitleScreen panorama and GameRenderer (Project.gluPerspective).
+    // A real install gets it from the launcher's library list, so it is only needed to make
+    // `gradlew runClient` work; picked up from the local launcher install when present so the
+    // build still resolves on a machine that does not have it.
+    def gluJar = fileTree(dir: "${System.properties['user.home']}/.minecraft/libraries/org/lwjgl/lwjgl/lwjgl_util",
+                          include: '**/*.jar')
+    if (!gluJar.isEmpty()) {
+        runtimeOnly files(gluJar.files.first())
+    }
+
     // Vulkan dependencies
     include(implementation("org.lwjgl:lwjgl-vulkan:$lwjglVersion"))
     include(implementation("org.lwjgl:lwjgl-vma:$lwjglVersion"))

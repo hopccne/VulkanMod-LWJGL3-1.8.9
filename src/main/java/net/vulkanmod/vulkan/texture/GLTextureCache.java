@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan.texture;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.system.MemoryUtil;
 
@@ -25,6 +26,7 @@ public class GLTextureCache {
 
     public static void syncBoundTexture() {
         int trackedId = VRenderSystem.getBoundTextureId();
+        SmartAnimations.markUsed(trackedId);
 
         // Fast path: tracked ID matches last synced — skip all GL calls (99% of draws)
         if (trackedId == lastSyncedGlId && lastSyncedImage != null && trackedId != 0) {
@@ -164,26 +166,42 @@ public class GLTextureCache {
      * int[] path, so none of them were reaching Vulkan: the atlas was read back once with
      * glGetTexImage and then never refreshed. Lava, water, fire and portals were frozen.
      */
-    public static void uploadSubRegion(int glId, int[] pixels, int width, int height,
+    public static void uploadSubRegion(int glId, int[][] levels, int width, int height,
                                        int xOffset, int yOffset) {
-        if (glId <= 0 || pixels == null || width <= 0 || height <= 0) return;
+        if (glId <= 0 || levels == null || levels.length == 0 || width <= 0 || height <= 0) return;
+
+        if (!SmartAnimations.shouldUpload(glId)) return;
 
         VulkanImage image = cache.get(glId);
         if (image == null) return; // atlas not mirrored to Vulkan (yet); nothing to refresh
 
-        if (xOffset < 0 || yOffset < 0
-                || xOffset + width > image.getWidth() || yOffset + height > image.getHeight()) {
-            return;
-        }
+        // Refresh every mip level Minecraft supplied. Updating only level 0 would leave the
+        // lower levels showing the previous animation frame, which reads as distant lava and
+        // water freezing while the same blocks up close animate.
+        int levelCount = Math.min(levels.length, image.getMipLevels());
+        for (int level = 0; level < levelCount; level++) {
+            int[] pixels = levels[level];
+            if (pixels == null) continue;
 
-        int count = width * height;
-        if (pixels.length < count) return;
+            int lw = width >> level, lh = height >> level;
+            int lx = xOffset >> level, ly = yOffset >> level;
+            if (lw <= 0 || lh <= 0) break;
 
-        ByteBuffer dst = convertPixels(pixels, count);
-        try {
-            image.uploadSubTextureAsync(0, width, height, xOffset, yOffset, 4, 0, 0, width, dst);
-        } catch (Exception e) {
-            Initializer.LOGGER.error("[GLTextureCache] Failed to upload animation frame for {}", glId, e);
+            int count = lw * lh;
+            if (pixels.length < count) continue;
+            if (lx < 0 || ly < 0
+                    || lx + lw > (image.getWidth() >> level) || ly + lh > (image.getHeight() >> level)) {
+                continue;
+            }
+
+            ByteBuffer dst = convertPixels(pixels, count);
+            try {
+                image.uploadSubTextureAsync(level, lw, lh, lx, ly, 4, 0, 0, lw, dst);
+            } catch (Exception e) {
+                Initializer.LOGGER.error("[GLTextureCache] Failed to upload animation frame for {} level {}",
+                        glId, level, e);
+                return;
+            }
         }
     }
 
@@ -245,6 +263,31 @@ public class GLTextureCache {
         }
     }
 
+    /** -Dvulkanmod.dumptextures=true writes what we hand Vulkan to disk, to compare against GL. */
+    private static final boolean DUMP = Boolean.getBoolean("vulkanmod.dumptextures");
+
+    private static void dumpLevel(int glId, int level, int w, int h, ByteBuffer rgba) {
+        if (!DUMP) return;
+        try {
+            java.awt.image.BufferedImage img =
+                    new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int i = (y * w + x) * 4;
+                    int r = rgba.get(i) & 0xFF, g = rgba.get(i + 1) & 0xFF;
+                    int b = rgba.get(i + 2) & 0xFF, a = rgba.get(i + 3) & 0xFF;
+                    img.setRGB(x, y, (a << 24) | (r << 16) | (g << 8) | b);
+                }
+            }
+            java.io.File out = new java.io.File("texdump");
+            out.mkdirs();
+            javax.imageio.ImageIO.write(img, "png", new java.io.File(out, "tex" + glId + "_mip" + level + ".png"));
+            Initializer.LOGGER.warn("[GLTextureCache] dumped tex {} level {} ({}x{})", glId, level, w, h);
+        } catch (Exception e) {
+            Initializer.LOGGER.error("[GLTextureCache] dump failed", e);
+        }
+    }
+
     private static void readAndCacheTexture(int glTextureId) {
         int width = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_WIDTH);
         int height = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_HEIGHT);
@@ -283,15 +326,59 @@ public class GLTextureCache {
             // GL_LINEAR = 0x2601, GL_NEAREST = 0x2600
             boolean blur = (magFilter == GL11.GL_LINEAR);
 
-            // Only mipmap textures that are large AND fully opaque.
-            // Textures with alpha-tested content (terrain atlas with grass, leaves,
-            // flowers) must NOT be mipmapped because mip generation averages
-            // transparent and opaque texels, causing alpha-tested geometry to
-            // disappear at distance.
-            boolean useMipmaps = (width >= 64 && height >= 64) && !hasAlphaHoles(pixels, width, height);
-            VulkanImage vkImage = useMipmaps
-                    ? new VulkanImage(width, height, 4, blur, clamp, pixels, true)
-                    : new VulkanImage(width, height, 4, blur, clamp, pixels);
+            // Mirror whatever mip chain GL already holds.
+            //
+            // This used to be "mipmap only fully opaque textures", which excluded the block atlas
+            // because of grass, leaves and glass -- and an unmipmapped 512x512 atlas is both the
+            // shimmering over-sharp look on distant terrain and a serious bandwidth problem,
+            // since every distant fragment samples a texel far from its neighbour's and the
+            // texture cache never hits. Minecraft generates alpha-aware mip levels itself, so
+            // copying its levels gives vanilla's appearance and vanilla's sampling behaviour.
+            // Probe how many levels GL actually holds. GL_TEXTURE_MAX_LEVEL only states how many
+            // are *allowed*: Minecraft sets it from the mipmap option even for textures it never
+            // fills. Creating the Vulkan image from that count left the missing levels
+            // uninitialised, and sampling them produced a black checkerboard over distant terrain.
+            int maxLevel = GL11.glGetTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_MAX_LEVEL);
+            int levelCap = Math.max(1, Math.min(maxLevel + 1, VulkanImage.calculateMipLevels(width, height)));
+            if (Boolean.getBoolean("vulkanmod.nomipmaps")) levelCap = 1;
+            int levelCount = 1;
+            for (int level = 1; level < levelCap; level++) {
+                int lw = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, level, GL11.GL_TEXTURE_WIDTH);
+                int lh = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, level, GL11.GL_TEXTURE_HEIGHT);
+                int expectedW = Math.max(1, width >> level), expectedH = Math.max(1, height >> level);
+                if (lw != expectedW || lh != expectedH) break;
+                levelCount = level + 1;
+            }
+
+            VulkanImage vkImage;
+            if (levelCount > 1) {
+                vkImage = VulkanImage.createWithMipLevels(levelCount, width, height, 4, blur, clamp);
+                pixels.position(0);
+                dumpLevel(glTextureId, 0, width, height, pixels);
+                vkImage.uploadMipLevel(0, width, height, pixels);
+
+                ByteBuffer levelBuf = null;
+                try {
+                    for (int level = 1; level < levelCount; level++) {
+                        int lw = Math.max(1, width >> level), lh = Math.max(1, height >> level);
+                        int needed = lw * lh * 4;
+                        if (levelBuf == null || levelBuf.capacity() < needed) {
+                            if (levelBuf != null) MemoryUtil.memFree(levelBuf);
+                            levelBuf = MemoryUtil.memAlloc(needed);
+                        }
+                        levelBuf.clear();
+                        GL11.glGetTexImage(GL11.GL_TEXTURE_2D, level, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, levelBuf);
+                        levelBuf.position(0);
+                        dumpLevel(glTextureId, level, lw, lh, levelBuf);
+                        vkImage.uploadMipLevel(level, lw, lh, levelBuf);
+                    }
+                } finally {
+                    if (levelBuf != null) MemoryUtil.memFree(levelBuf);
+                }
+            } else {
+                vkImage = new VulkanImage(width, height, 4, blur, clamp, pixels);
+            }
+
             cache.put(glTextureId, vkImage);
             lastSyncedGlId = glTextureId;
             lastSyncedImage = vkImage;
@@ -299,8 +386,8 @@ public class GLTextureCache {
 
             syncCount++;
             if (syncCount <= 30) {
-                Initializer.LOGGER.info("[GLTextureCache] Cached GL texture {} -> VulkanImage ({}x{}){}",
-                        glTextureId, width, height, allZero ? " [EMPTY]" : "");
+                Initializer.LOGGER.info("[GLTextureCache] Cached GL texture {} -> VulkanImage ({}x{}, {} mip levels){}",
+                        glTextureId, width, height, levelCount, allZero ? " [EMPTY]" : "");
             }
         } catch (Exception e) {
             Initializer.LOGGER.error("[GLTextureCache] Failed to sync texture {}", glTextureId, e);
@@ -310,23 +397,6 @@ public class GLTextureCache {
         }
     }
 
-    /**
-     * Returns true if ANY sampled pixel has alpha < 255.
-     * Only 100% opaque textures get mipmaps.
-     */
-    private static boolean hasAlphaHoles(ByteBuffer pixels, int width, int height) {
-        int totalPixels = width * height;
-        int step = Math.max(1, totalPixels / 4096);
-        for (int i = 0; i < totalPixels; i += step) {
-            int alphaIndex = i * 4 + 3;
-            if (alphaIndex < pixels.limit()) {
-                if ((pixels.get(alphaIndex) & 0xFF) < 255) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
 
     private static boolean isBufferEmpty(ByteBuffer buffer, int checkBytes) {
         for (int i = 0; i < checkBytes; i++) {

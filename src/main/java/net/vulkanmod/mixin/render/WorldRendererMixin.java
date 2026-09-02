@@ -51,6 +51,7 @@ public class WorldRendererMixin {
 
         // Begin occlusion culling frame (swap prev/current maps)
         FrustumCuller.beginFrame();
+        net.vulkanmod.vulkan.texture.SmartAnimations.markWorldRendered();
 
         // Update frustum planes from current matrices — reuse static temp
         try {

@@ -90,6 +90,8 @@ public class Drawer {
     private IndirectBuffer[] instanceBuffers;   // per frame in flight
     private IndirectBuffer zeroInstanceBuffer;  // 16 zero bytes, bound for non-batched draws
 
+    private final net.vulkanmod.vulkan.compute.HZBPass hzbPass = new net.vulkanmod.vulkan.compute.HZBPass();
+
     private int mdiCmdCount = 0;
     private VertexBuffer mdiArena = null;
     private Pipeline mdiPipeline = null;
@@ -152,6 +154,8 @@ public class Drawer {
 
     private static int currentFrame = 0;
     private int imageIndex = 0;
+    /** Swapchain image the previous frame rendered into; its depth attachment feeds the HZB. */
+    private int prevImageIndex = -1;
     private final int commandBuffersCount = getSwapChainFramebuffers().size();
     private boolean[] activeCommandBuffers = new boolean[getSwapChainFramebuffers().size()];
 
@@ -207,6 +211,14 @@ public class Drawer {
         createSyncObjects();
 
         PerformanceProfiler.initGpuTimers(MAX_FRAMES_IN_FLIGHT);
+
+        if (net.vulkanmod.vulkan.compute.HZBCulling.ENABLED) {
+            // resize(), not init(): the extent here is the real one, while the extent at startup
+            // is the default window size. A pyramid built for that covered a corner of the screen.
+            net.vulkanmod.vulkan.compute.HZBCulling.getInstance()
+                    .resize(getSwapchainExtent().width(), getSwapchainExtent().height());
+            hzbPass.prepare(MAX_FRAMES_IN_FLIGHT);
+        }
 
         // boolean[] elements default to false in Java — no initialization needed
 
@@ -483,6 +495,7 @@ public class Drawer {
         // Baseline for the frame: no chunk offset, and no camera matrix until setupTerrain
         // establishes one (a menu frame never renders terrain at all).
         VRenderSystem.beginFrame();
+        net.vulkanmod.vulkan.texture.SmartAnimations.beginFrame();
         VRenderSystem.clearChunkOffset();
         VRenderSystem.invalidateCameraMvp();
         invalidateLayerCache();
@@ -697,6 +710,26 @@ public class Drawer {
 
     public static int getCurrentFrame() { return currentFrame; }
 
+    /** @return the pre-pass command buffer for this frame, or null when culling is off. */
+    private VkCommandBuffer recordOcclusionPass() {
+        if (!net.vulkanmod.vulkan.compute.HZBCulling.getInstance().isReady()) return null;
+        if (indirectBuffers == null || mdiFrameCursor <= 0) return null;
+
+        // Depth attachments are picked by swapchain image, not by frame-in-flight index, so the
+        // pyramid has to be reduced from the image the previous frame actually rendered into.
+        // Reading by frame index sampled whichever attachment happened to share that slot.
+        int prev = prevImageIndex;
+        if (prev < 0 || prev >= Vulkan.getDepthImageCount() || prev == imageIndex) return null;
+
+        java.nio.ByteBuffer cameraMvp = VRenderSystem.getCameraMvpBytes();
+        if (cameraMvp == null) return null;
+
+        return hzbPass.record(currentFrame,
+                Vulkan.getDepthImage(prev), Vulkan.getDepthImageView(prev),
+                indirectBuffers[currentFrame].getId(), instanceBuffers[currentFrame].getId(),
+                mdiFrameCursor, cameraMvp);
+    }
+
     private void drawFrame() {
         final long tDraw = PerformanceProfiler.now();
         try (MemoryStack stack = stackPush()) {
@@ -707,7 +740,19 @@ public class Drawer {
             submitInfo.pWaitSemaphores(stack.longs(imageAvailableSemaphores.get(currentFrame)));
             submitInfo.pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT));
             submitInfo.pSignalSemaphores(stack.longs(renderFinishedSemaphores.get(currentFrame)));
-            submitInfo.pCommandBuffers(stack.pointers(commandBuffers.get(imageIndex)));
+
+            // The occlusion pass has to run before the frame's indirect draws read the commands
+            // it rewrites, and compute cannot be dispatched inside a render pass -- so it goes in
+            // its own buffer, submitted first. By now the CPU has written every command, so the
+            // cull sees the complete batch.
+            hzbPass.prepare(MAX_FRAMES_IN_FLIGHT);
+            VkCommandBuffer hzbCmd = recordOcclusionPass();
+            prevImageIndex = imageIndex;
+            if (hzbCmd != null) {
+                submitInfo.pCommandBuffers(stack.pointers(hzbCmd, commandBuffers.get(imageIndex)));
+            } else {
+                submitInfo.pCommandBuffers(stack.pointers(commandBuffers.get(imageIndex)));
+            }
 
             vkResetFences(device, stack.longs(inFlightFences.get(currentFrame)));
 
@@ -763,6 +808,14 @@ public class Drawer {
         createSyncObjects();
 
         PerformanceProfiler.initGpuTimers(MAX_FRAMES_IN_FLIGHT);
+
+        if (net.vulkanmod.vulkan.compute.HZBCulling.ENABLED) {
+            // resize(), not init(): the extent here is the real one, while the extent at startup
+            // is the default window size. A pyramid built for that covered a corner of the screen.
+            net.vulkanmod.vulkan.compute.HZBCulling.getInstance()
+                    .resize(getSwapchainExtent().width(), getSwapchainExtent().height());
+            hzbPass.prepare(MAX_FRAMES_IN_FLIGHT);
+        }
 
         Vulkan.recreateSwapChain();
         currentFrame = 0;

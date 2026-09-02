@@ -1,6 +1,9 @@
 package net.vulkanmod.mixin.render;
 
 import net.minecraft.client.render.VertexFormat;
+import net.minecraft.client.render.VertexFormatElement;
+
+import java.util.List;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.Drawer;
 import net.vulkanmod.vulkan.Pipeline;
@@ -35,6 +38,8 @@ public class VertexBufferMixin {
     // chunk can join the batched (indirect multi-draw) terrain pass; persistentVB is then unused.
     @Unique private net.vulkanmod.vulkan.memory.ChunkArena.Slot arenaSlot;
     @Unique private net.vulkanmod.vulkan.memory.ChunkArena arena;
+    /** True when this buffer holds the 16-byte compressed terrain layout. */
+    @Unique private boolean compressed;
 
     // Reusable off-heap upload buffer — avoids ByteBuffer.allocateDirect per chunk upload
     @Unique private ByteBuffer uploadBuf;
@@ -70,33 +75,142 @@ public class VertexBufferMixin {
 
         // Direct upload. Face-direction culling used to live here: quads were classified by
         // facing on a worker thread, reordered into per-direction runs, and whole directions
-        // were skipped based on where the camera sat relative to the section.
-        //
-        // It is gone because the visibility test it relied on is only sound for flat faces
-        // exactly aligned to an axis, and Minecraft's chunk meshes are full of geometry that is
-        // not: stairs, slabs, fences, rails, plants, and every model with a bevelled edge. The
-        // fixes for that kept shrinking what could safely be culled while the false negatives
-        // kept coming back, and the remaining benefit -- vertex fetch and vertex shading on
-        // back-facing quads, which the GPU discards at rasterisation anyway -- never justified
-        // dropping geometry the player could see.
-        //
-        // Removing it also puts terrain back on the synchronous path, so a rebuilt chunk shows
-        // up in the same frame instead of waiting a worker round trip, and the per-chunk heap
-        // copies that round trip needed are gone with it.
+        // were skipped based on where the camera sat relative to the section. It is gone because
+        // the visibility test it relied on is only sound for flat, axis-aligned faces, and
+        // Minecraft's meshes are full of geometry that is not.
         int oldPos2 = buffer.position();
         buffer.position(pos);
-        ByteBuffer copy = getUploadBuffer(dataSize);
         int savedLimit = buffer.limit();
         buffer.limit(pos + dataSize);
-        copy.put(buffer);
-        copy.flip();
+
+        // Compression happens here, on the upload, where the buffer and the vertex count that
+        // describes it are unambiguously paired. Repacking on the chunk worker and parking the
+        // result for collection was faster on paper but keyed the parked mesh by its ByteBuffer;
+        // BufferBuilders are pooled, so one chunk's mesh got collected for another's upload and
+        // smeared torn geometry and wrong textures across the world.
+        ByteBuffer copy;
+        int uploadSize;
+        if (resolveOffsets(this.format, vertexSize)) {
+            compressed = true;
+            uploadSize = vertexCount * COMPRESSED_STRIDE;
+            copy = getUploadBuffer(uploadSize);
+            compressVertices(buffer, pos, vertexCount, vertexSize, copy, 0);
+            copy.position(0).limit(uploadSize);
+        } else {
+            compressed = false;
+            uploadSize = dataSize;
+            copy = getUploadBuffer(dataSize);
+            copy.put(buffer);
+            copy.flip();
+        }
+
         buffer.limit(savedLimit);
         buffer.position(oldPos2);
 
-        uploadToPersistentVB(copy, dataSize);
+        uploadToPersistentVB(copy, uploadSize);
         persistentVertexCount = vertexCount;
 
         buffer.position(pos);
+    }
+
+    @Unique private static final int COMPRESSED_STRIDE = 16;
+    @Unique private static final float POS_SCALE = 2048.0f;
+    @Unique private static final float POS_OFFSET = -4.0f;
+
+    // Byte offsets of the four elements inside Minecraft's vertex, resolved per format.
+    // 1.8.9 hands us the same set of elements in more than one order
+    // (POSITION,COLOR,UV,UV2 and POSITION,UV,COLOR,UV2), so these cannot be hard-coded:
+    // assuming one order silently reinterpreted colour bytes as coordinates and drew garbage.
+    @Unique private int offPos = -1, offColor = -1, offUV0 = -1, offUV2 = -1;
+
+    @Unique
+    private boolean resolveOffsets(VertexFormat format, int vertexSize) {
+        if (!net.vulkanmod.vulkan.PipelineManager.COMPRESS_TERRAIN) return false;
+        if (format == null || vertexSize != 28) return false;
+
+        offPos = offColor = offUV0 = offUV2 = -1;
+        int offset = 0;
+        for (VertexFormatElement element : format.getElements()) {
+            VertexFormatElement.Type type = element.getType();
+            if (type == VertexFormatElement.Type.POSITION
+                    && element.getFormat() == VertexFormatElement.Format.FLOAT) {
+                offPos = offset;
+            } else if (type == VertexFormatElement.Type.COLOR) {
+                offColor = offset;
+            } else if (type == VertexFormatElement.Type.UV) {
+                if (element.getFormat() == VertexFormatElement.Format.FLOAT) offUV0 = offset;
+                else if (element.getFormat() == VertexFormatElement.Format.SHORT) offUV2 = offset;
+            }
+            offset += element.getSize();
+        }
+        return offPos >= 0 && offColor >= 0 && offUV0 >= 0 && offUV2 >= 0;
+    }
+
+    @Unique
+    private void compressVertices(ByteBuffer src, int base, int vertexCount,
+                                  int srcStride, ByteBuffer dst, int dstBase) {
+        for (int i = 0; i < vertexCount; i++) {
+            int s = base + i * srcStride;
+            int d = dstBase + i * COMPRESSED_STRIDE;
+
+            // Position: chunk-local floats to fixed point. The bias keeps geometry that pokes
+            // slightly outside the section (fences, fluids) inside the signed 16-bit range.
+            dst.putShort(d,     packPos(src.getFloat(s + offPos)));
+            dst.putShort(d + 2, packPos(src.getFloat(s + offPos + 4)));
+            dst.putShort(d + 4, packPos(src.getFloat(s + offPos + 8)));
+
+            // Lightmap: two shorts holding values up to 240; the low byte of each is enough.
+            int block = src.getShort(s + offUV2) & 0xFF;
+            int sky = src.getShort(s + offUV2 + 2) & 0xFF;
+            dst.putShort(d + 6, (short) ((sky << 8) | block));
+
+            // UV0: normalised into uint16.
+            dst.putShort(d + 8,  packUV(src.getFloat(s + offUV0)));
+            dst.putShort(d + 10, packUV(src.getFloat(s + offUV0 + 4)));
+
+            // Colour passes through untouched.
+            dst.putInt(d + 12, src.getInt(s + offColor));
+        }
+    }
+
+    @Unique
+    private boolean uploadCompressed(ByteBuffer src, int srcBase, int vertexCount,
+                                     int srcStride, int uploadSize) {
+        if (!Drawer.getInstance().isBatchingAvailable()) return false;
+
+        arena = net.vulkanmod.vulkan.memory.ChunkArena.forStride(COMPRESSED_STRIDE);
+        net.vulkanmod.vulkan.memory.ChunkArena.Slot slot = arena.allocate(arenaSlot, vertexCount);
+        if (slot == null) return false;
+        arenaSlot = slot;
+
+        if (persistentVB != null) {
+            net.vulkanmod.vulkan.memory.MemoryManager.addToFreeable(persistentVB);
+            persistentVB = null;
+        }
+
+        return arena.uploadGenerated(slot, uploadSize,
+                (dst, base) -> compressVertices(src, srcBase, vertexCount, srcStride, dst, base));
+    }
+
+    @Unique
+    private static short packPos(float v) {
+        // (v + POS_OFFSET) * SCALE, i.e. (v - 4) * 2048. The bias is subtracted, not added:
+        // adding it pushed a chunk's [0,16] range up to [8192, 40960], overflowing the signed
+        // short above v = 12 and clamping everything higher, which tore the geometry apart.
+        // Biasing down maps [0,16] to [-8192, 24576], with room for the overhang from fences
+        // and fluids at either end.
+        int i = Math.round((v + POS_OFFSET) * POS_SCALE);
+        if (i > Short.MAX_VALUE) i = Short.MAX_VALUE;
+        else if (i < Short.MIN_VALUE) i = Short.MIN_VALUE;
+        return (short) i;
+    }
+
+    @Unique
+    private static short packUV(float v) {
+        int i = Math.round(v * 65535.0f);
+        if (i > 65535) i = 65535;
+        else if (i < 0) i = 0;
+        return (short) i;
     }
 
     @Unique
@@ -114,7 +228,8 @@ public class VertexBufferMixin {
     private void uploadToPersistentVB(ByteBuffer data, int dataSize) {
         // Preferred path: suballocate out of the arena shared by every chunk of this stride, so
         // one vertex bind covers the whole terrain batch.
-        int vertexSize = this.format != null ? this.format.getVertexSize() : 0;
+        int vertexSize = compressed ? COMPRESSED_STRIDE
+                : (this.format != null ? this.format.getVertexSize() : 0);
         if (vertexSize > 0 && Drawer.getInstance().isBatchingAvailable()) {
             arena = net.vulkanmod.vulkan.memory.ChunkArena.forStride(vertexSize);
             net.vulkanmod.vulkan.memory.ChunkArena.Slot slot =
@@ -180,7 +295,11 @@ public class VertexBufferMixin {
 
         if (mode != 7 && mode != 6 && mode != 5 && mode != 4) return;
 
-        Pipeline pipeline = PipelineManager.getInstance().getPipelineForFormat(this.format);
+        // Compressed terrain has its own pipeline: the vertex layout is described by hand
+        // rather than derived from Minecraft's VertexFormat.
+        Pipeline pipeline = compressed
+                ? PipelineManager.getInstance().getCompressedTerrainPipeline()
+                : PipelineManager.getInstance().getPipelineForFormat(this.format);
         if (pipeline == null) return;
 
         // The GL modelview still has to be read here for every chunk.

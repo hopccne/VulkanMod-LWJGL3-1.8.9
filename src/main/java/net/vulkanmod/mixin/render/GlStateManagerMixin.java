@@ -16,92 +16,111 @@ import java.nio.FloatBuffer;
 @Mixin(GlStateManager.class)
 public class GlStateManagerMixin {
 
+    // Blend, depth, cull, colour and colour-mask state is mirrored into VRenderSystem and the
+    // original call is cancelled, so the OpenGL driver never sees it. Nothing reads any of it
+    // back: the readbacks this mod still performs are the modelview and projection matrices,
+    // the fog colour and texture parameters, so those hooks deliberately stay as @At("RETURN")
+    // and let the real call through.
+
     // === Blend State ===
 
-    @Inject(method = "enableBlend", at = @At("RETURN"))
+    @Inject(method = "enableBlend", at = @At("HEAD"), cancellable = true)
     private static void onEnableBlend(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         Drawer.currentBlendState = Pipeline.DEFAULT_BLEND_STATE;
+        ci.cancel();
     }
 
-    @Inject(method = "disableBlend", at = @At("RETURN"))
+    @Inject(method = "disableBlend", at = @At("HEAD"), cancellable = true)
     private static void onDisableBlend(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         Drawer.currentBlendState = Pipeline.NO_BLEND_STATE;
+        ci.cancel();
     }
 
-    @Inject(method = "blendFunc", at = @At("RETURN"))
+    @Inject(method = "blendFunc", at = @At("HEAD"), cancellable = true)
     private static void onBlendFunc(int src, int dst, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         Drawer.currentBlendState = Pipeline.getOrCreateBlendState(src, dst, src, dst);
+        ci.cancel();
     }
 
-    @Inject(method = "blendFuncSeparate", at = @At("RETURN"))
+    @Inject(method = "blendFuncSeparate", at = @At("HEAD"), cancellable = true)
     private static void onBlendFuncSeparate(int srcRgb, int dstRgb, int srcAlpha, int dstAlpha, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         Drawer.currentBlendState = Pipeline.getOrCreateBlendState(srcRgb, dstRgb, srcAlpha, dstAlpha);
+        ci.cancel();
     }
 
     // === Depth State ===
 
-    @Inject(method = "enableDepthTest", at = @At("RETURN"))
+    @Inject(method = "enableDepthTest", at = @At("HEAD"), cancellable = true)
     private static void onEnableDepth(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.enableDepthTest();
+        ci.cancel();
     }
 
-    @Inject(method = "disableDepthTest", at = @At("RETURN"))
+    @Inject(method = "disableDepthTest", at = @At("HEAD"), cancellable = true)
     private static void onDisableDepth(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.disableDepthTest();
+        ci.cancel();
     }
 
-    @Inject(method = "depthFunc", at = @At("RETURN"))
+    @Inject(method = "depthFunc", at = @At("HEAD"), cancellable = true)
     private static void onDepthFunc(int func, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.depthFunc(func);
+        ci.cancel();
     }
 
-    @Inject(method = "depthMask", at = @At("RETURN"))
+    @Inject(method = "depthMask", at = @At("HEAD"), cancellable = true)
     private static void onDepthMask(boolean mask, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.depthMask(mask);
+        ci.cancel();
     }
 
     // === Cull State ===
 
-    @Inject(method = "enableCull", at = @At("RETURN"))
+    @Inject(method = "enableCull", at = @At("HEAD"), cancellable = true)
     private static void onEnableCull(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.enableCull();
+        ci.cancel();
     }
 
-    @Inject(method = "disableCull", at = @At("RETURN"))
+    @Inject(method = "disableCull", at = @At("HEAD"), cancellable = true)
     private static void onDisableCull(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.disableCull();
+        ci.cancel();
     }
 
     // === Color ===
 
-    @Inject(method = "color4f", at = @At("RETURN"))
+    @Inject(method = "color4f", at = @At("HEAD"), cancellable = true)
     private static void onColor4f(float r, float g, float b, float a, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.setShaderColor(r, g, b, a);
+        ci.cancel();
     }
 
-    @Inject(method = "color3f", at = @At("RETURN"))
+    @Inject(method = "color3f", at = @At("HEAD"), cancellable = true)
     private static void onColor3f(float r, float g, float b, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.setShaderColor(r, g, b, 1.0f);
+        ci.cancel();
     }
 
     // === Color Mask ===
 
-    @Inject(method = "colorMask", at = @At("RETURN"))
+    @Inject(method = "colorMask", at = @At("HEAD"), cancellable = true)
     private static void onColorMask(boolean r, boolean g, boolean b, boolean a, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.colorMask(r, g, b, a);
+        ci.cancel();
     }
 
     // === Clear ===

@@ -28,7 +28,12 @@
     "perf.SprintFixMixin",
     "network.ClientConnectionMixin",
     "perf.BlockModelRendererMixin",
-    "render.BlockOutlineMixin"
+    "perf.ChunkRebuildCountMixin",
+    "perf.ChunkRebuildPriorityMixin",
+    "perf.ChunkInfoAccessor",
+    "render.BlockOutlineMixin",
+    "render.AutoWorldMixin",
+    "render.SettingsKeyMixin"
   ],
   "injectors": {
     "defaultRequire": 1

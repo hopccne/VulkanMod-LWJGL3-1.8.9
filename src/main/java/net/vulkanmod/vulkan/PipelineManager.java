@@ -29,6 +29,32 @@ public class PipelineManager {
         return INSTANCE;
     }
 
+    /** -Dvulkanmod.compressvertices=false falls back to Minecraft's 28-byte BLOCK layout. */
+    public static final boolean COMPRESS_TERRAIN =
+            !"false".equalsIgnoreCase(System.getProperty("vulkanmod.compressvertices"));
+
+    private Pipeline compressedTerrainPipeline;
+    private boolean compressedTerrainFailed = false;
+
+    /**
+     * Pipeline for terrain rebuilt into the 16-byte layout. Terrain is the biggest vertex stream
+     * in the frame, and Minecraft's BLOCK format spends 28 bytes on what fits in 16.
+     */
+    public Pipeline getCompressedTerrainPipeline() {
+        if (!COMPRESS_TERRAIN || compressedTerrainFailed) return null;
+        if (compressedTerrainPipeline != null) return compressedTerrainPipeline;
+
+        try {
+            compressedTerrainPipeline = new Pipeline(null, "core/terrain_compressed");
+            Initializer.LOGGER.info("Created compressed terrain pipeline (16-byte vertices)");
+        } catch (Exception e) {
+            compressedTerrainFailed = true;
+            Initializer.LOGGER.error("Failed to create the compressed terrain pipeline; "
+                    + "falling back to Minecraft's vertex layout", e);
+        }
+        return compressedTerrainPipeline;
+    }
+
     public Pipeline getPipelineForFormat(VertexFormat format) {
         // Fast path: identity lookup (no string generation, no hashing)
         Pipeline cached = formatCache.get(format);
