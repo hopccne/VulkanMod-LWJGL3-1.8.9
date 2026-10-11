@@ -32,6 +32,9 @@ layout(push_constant) uniform PushConstants {
     ivec2 size;
     int flags;         // 1 = tint generated frames (debug)
     int iterations;
+    vec4 inf0;         // rows of the inverse of the map at infinite depth (ndc, 1) -> (ndc, 1)
+    vec4 inf1;
+    vec4 inf2;
 } pc;
 
 vec2 toNdc(vec2 p) {
@@ -86,7 +89,12 @@ void main() {
 
     for (int seed = 0; seed < 2; seed++) {
         vec2 s = x;
-        if (seed == 1) s = x - (forwardMap(x, 1.0).xy - x);
+        if (seed == 0) {
+            // Exact for everything far away and for rotation: only parallax is left to the iterations.
+            vec3 n = vec3(toNdc(x), 1.0);
+            vec3 h = vec3(dot(pc.inf0.xyz, n), dot(pc.inf1.xyz, n), dot(pc.inf2.xyz, n));
+            if (h.z > 1.0e-6) s = toPixel(h.xy / h.z);
+        }
         s = clamp(s, lo, hi);
         for (int it = 0; it < pc.iterations; it++) {
             vec3 t = forwardMap(s, depthAt(s));
@@ -102,6 +110,10 @@ void main() {
         } else if (d > backD) {
             backD = d; back = s;
         }
+        // Converged on a flat patch: another seed could only find the same surface.
+        if (seed == 0 && found && dot(e, e) < 0.01 && abs(depthAt(s + vec2(2.0, 0.0)) - d) < 1.0e-4
+                && abs(depthAt(s - vec2(2.0, 0.0)) - d) < 1.0e-4 && abs(depthAt(s + vec2(0.0, 2.0)) - d) < 1.0e-4
+                && abs(depthAt(s - vec2(0.0, 2.0)) - d) < 1.0e-4) break;
     }
 
     // Disocclusion: no source surface lands here; the background next to it is the best guess.

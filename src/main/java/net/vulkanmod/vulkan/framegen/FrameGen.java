@@ -373,8 +373,10 @@ public final class FrameGen {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipeline());
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipelineLayout(),
                     0, stack.longs(sets[s]), null);
-            ByteBuffer pc = stack.malloc(80);
-            new Matrix4f(forwardMatrix()).get(0, pc);
+            ByteBuffer pc = stack.malloc(128);
+            Matrix4d fwd = forwardMatrix();
+            new Matrix4f(fwd).get(0, pc);
+            putInfinityInverse(fwd, pc);
             pc.putInt(64, width).putInt(68, height);
             pc.putInt(72, VulkanModConfig.FRAME_GEN_TINT.value ? 1 : 0).putInt(76, ITERATIONS);
             vkCmdPushConstants(cmd, pipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
@@ -426,6 +428,27 @@ public final class FrameGen {
         }
         slot = (s + 1) % SLOTS;
         genCount++;
+    }
+
+    /**
+     * Writes, as three vec4 rows at byte 80, the inverse of the map at infinite depth (depth 1): a
+     * homography, so the exact backward warp of everything far away (and of any pure rotation). The
+     * shader starts its search there; only parallax is left for the iterations.
+     */
+    private static void putInfinityInverse(Matrix4d f, ByteBuffer pc) {
+        Matrix3d h = new Matrix3d(
+                f.m00(), f.m01(), f.m03(),
+                f.m10(), f.m11(), f.m13(),
+                f.m20() + f.m30(), f.m21() + f.m31(), f.m23() + f.m33());
+        if (Math.abs(h.determinant()) < 1.0e-12) {
+            h.identity();
+        } else {
+            h.invert();
+        }
+        for (int r = 0; r < 3; r++) {
+            pc.putFloat(80 + 16 * r, (float) h.get(0, r)).putFloat(84 + 16 * r, (float) h.get(1, r))
+                    .putFloat(88 + 16 * r, (float) h.get(2, r)).putFloat(92 + 16 * r, 0f);
+        }
     }
 
     /**
@@ -555,7 +578,7 @@ public final class FrameGen {
                         new ComputePipeline.DescriptorBinding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                }, 80, SLOTS);
+                }, 128, SLOTS);
         for (int i = 0; i < SLOTS; i++) sets[i] = pipeline.allocateDescriptorSet();
 
         linearSampler = sampler(VK_FILTER_LINEAR);
