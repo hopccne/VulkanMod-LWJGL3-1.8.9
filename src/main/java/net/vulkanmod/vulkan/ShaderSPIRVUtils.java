@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.NativeResource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -23,7 +24,7 @@ public class ShaderSPIRVUtils {
             if (is == null) {
                 throw new RuntimeException("Shader resource not found: " + resourcePath);
             }
-            String source = new String(is.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            String source = new String(readAll(is), java.nio.charset.StandardCharsets.UTF_8);
             return compileShader(shaderFile, source, shaderKind);
         } catch (IOException e) {
             throw new RuntimeException("Failed to read shader: " + resourcePath, e);
@@ -67,10 +68,27 @@ public class ShaderSPIRVUtils {
         return new SPIRV(result, shaderc_result_get_bytes(result));
     }
 
+    /**
+     * Reads a stream to the end.
+     *
+     * <p>Hand rolled rather than InputStream.readAllBytes, which arrived in Java 9: this mod is
+     * compiled to Java 8 bytecode so that Mixin does not raise the Minecraft classes it merges into
+     * beyond what a Java 8 runtime can load.
+     */
+    private static byte[] readAll(InputStream inputStream) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(32, inputStream.available()));
+        byte[] chunk = new byte[8192];
+        int read;
+        while ((read = inputStream.read(chunk)) != -1) {
+            out.write(chunk, 0, read);
+        }
+        return out.toByteArray();
+    }
+
     private static SPIRV readFromStream(InputStream inputStream) {
 
         try {
-            byte[] bytes = inputStream.readAllBytes();
+            byte[] bytes = readAll(inputStream);
             ByteBuffer buffer = MemoryUtil.memAlloc(bytes.length);
             buffer.put(bytes);
             buffer.position(0);

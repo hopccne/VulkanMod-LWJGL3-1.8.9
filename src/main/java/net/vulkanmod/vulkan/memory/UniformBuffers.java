@@ -93,9 +93,29 @@ public class UniformBuffers {
 
         public void uploadUBO(ByteBuffer buffer, int offset) {
             ByteBuffer dst = this.mappedView;
-            dst.position(offset);
             int size = buffer.remaining();
+
+            if (offset < 0 || offset + size > dst.capacity()) {
+                throw new IllegalStateException(String.format(
+                        "Uniform upload out of range: offset %d + size %d exceeds buffer of %d bytes",
+                        offset, size, dst.capacity()));
+            }
+
+            // The limit is opened before the position is moved, and that order matters.
+            //
+            // Buffer.position rejects a position past the current limit, and the limit still holds
+            // the end of the previous upload -- offset + size of that write. The next offset is
+            // advanced by align(size, minUniformBufferOffsetAlignment) instead, so the two only
+            // coincide when the uniform block is already a multiple of the device's alignment.
+            //
+            // On a device reporting a larger alignment than the block size, which is what AMD's
+            // Windows driver does, the new offset lands beyond the stale limit and this threw
+            // IllegalArgumentException from inside Buffer.position -- on the first screen drawn,
+            // with nothing in the message about alignment or uniforms.
+            dst.limit(dst.capacity());
+            dst.position(offset);
             dst.limit(offset + size);
+
             org.lwjgl.system.MemoryUtil.memCopy(buffer, dst);
             buffer.limit(buffer.capacity()).rewind();
         }

@@ -128,17 +128,21 @@ public class ComputePipeline {
             int storageCount = 0;
             int uniformCount = 0;
             int imageCount = 0;
+            int storageImageCount = 0;
             for (DescriptorBinding b : bindings) {
                 if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) storageCount++;
                 else if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) uniformCount++;
-                else if (b.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                         b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) imageCount++;
+                else if (b.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) imageCount++;
+                // Its own pool size: allocating a storage image from a pool sized only for combined
+                // samplers is outside the spec, even where a lenient driver lets it through.
+                else if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) storageImageCount++;
             }
 
             int poolSizeCount = 0;
             if (storageCount > 0) poolSizeCount++;
             if (uniformCount > 0) poolSizeCount++;
             if (imageCount > 0) poolSizeCount++;
+            if (storageImageCount > 0) poolSizeCount++;
 
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.callocStack(
                     Math.max(poolSizeCount, 1), stack);
@@ -156,6 +160,11 @@ public class ComputePipeline {
             if (imageCount > 0) {
                 poolSizes.get(idx).type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
                 poolSizes.get(idx).descriptorCount(imageCount * maxSets);
+                idx++;
+            }
+            if (storageImageCount > 0) {
+                poolSizes.get(idx).type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                poolSizes.get(idx).descriptorCount(storageImageCount * maxSets);
                 idx++;
             }
 

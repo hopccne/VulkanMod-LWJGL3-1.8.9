@@ -32,6 +32,17 @@ public class GameRendererMixin {
     @Unique
     private double vulkanmod$precisionDY;
 
+    /**
+     * Between the world and the hand: the world is complete and its depth has not been cleared for
+     * the hand yet. "hand" is the profiler section pushed right before that clear.
+     */
+    @Inject(method = "renderWorld(IFJ)V", at = @At(value = "CONSTANT", args = "stringValue=hand"))
+    private void captureWorldForFrameGen(int anaglyphFilter, float tickDelta, long limitTime, CallbackInfo ci) {
+        if (!net.vulkanmod.Initializer.vulkanReady) return;
+        net.vulkanmod.vulkan.framegen.FrameGen.checkpoint(false);
+        net.vulkanmod.vulkan.Drawer.getInstance().captureForFrameGen(false);
+    }
+
     @Inject(method = "updateTargetedEntity", at = @At("HEAD"))
     private void captureTickDelta(float tickDelta, CallbackInfo ci) {
         this.vulkanmod$tickDelta = tickDelta;

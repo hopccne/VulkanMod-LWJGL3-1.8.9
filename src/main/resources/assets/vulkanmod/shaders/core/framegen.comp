@@ -1,0 +1,111 @@
+#version 450
+
+// Frame generation: the last real frame, reprojected to the camera half way to the next one.
+//
+// The scene in Minecraft is static except for entities, and the camera of both real frames is
+// known exactly, so for terrain and sky the reprojection is exact; only what was hidden in the last
+// frame (disocclusions) has no source and is filled from the background next to it.
+//
+// The warp is backward: for every output pixel x, find the source position s whose surface point
+// lands on x, by fixed-point iteration s <- s + (x - F(s)) with F the forward map of the source
+// pixel at its own depth. No atomics and no cracks when surfaces grow. Two seeds (no motion, and
+// the flow of a point at infinity) cover the foreground and the background of an edge; when both
+// converge the nearer surface wins, as the depth test would.
+//
+// Three captures of the last real frame: A, the world before the hand (colour and depth); B, after the
+// hand and the full screen overlays, before the HUD; and the final image. HUD pixels (final != B) and
+// hand pixels (depth in B < 1: the depth buffer is cleared right before the hand) are attached to the
+// screen and stay where they are. Everything else is the world, taken from B so that the full screen
+// overlays (vignette) come along, or from A where the hand covered it in B.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D worldColor;   // A
+layout(binding = 1) uniform sampler2D worldDepth;   // A depth (Vulkan convention, 0..1)
+layout(binding = 2) uniform sampler2D hudColor;     // B
+layout(binding = 3) uniform sampler2D hudDepth;     // B depth: < 1 only where the hand was drawn
+layout(binding = 4) uniform sampler2D finalColor;   // final image
+layout(binding = 5, rgba8) uniform writeonly image2D outImage;
+
+layout(push_constant) uniform PushConstants {
+    mat4 forward;      // source clip (ndc.xy, depth, 1) -> generated clip
+    ivec2 size;
+    int flags;         // 1 = tint generated frames (debug)
+    int iterations;
+} pc;
+
+vec2 toNdc(vec2 p) {
+    // The viewport is flipped (y = height, height = -height), as in the rest of the renderer.
+    return vec2(2.0 * p.x / float(pc.size.x) - 1.0, 1.0 - 2.0 * p.y / float(pc.size.y));
+}
+
+vec2 toPixel(vec2 n) {
+    return vec2((n.x + 1.0) * 0.5 * float(pc.size.x), (1.0 - n.y) * 0.5 * float(pc.size.y));
+}
+
+float depthAt(vec2 s) {
+    ivec2 i = clamp(ivec2(floor(s)), ivec2(0), pc.size - 1);
+    return texelFetch(worldDepth, i, 0).r;
+}
+
+// Where the source point at s (pixel coordinates) with depth d lands, and its new depth.
+vec3 forwardMap(vec2 s, float d) {
+    vec4 c = pc.forward * vec4(toNdc(s), d, 1.0);
+    if (c.w <= 1.0e-6) return vec3(-1.0e9, -1.0e9, 2.0);
+    vec3 n = c.xyz / c.w;
+    return vec3(toPixel(n.xy), n.z);
+}
+
+const float HAND = 0.99999;
+
+vec4 sourceColor(vec2 s) {
+    ivec2 i = clamp(ivec2(floor(s)), ivec2(0), pc.size - 1);
+    vec2 uv = s / vec2(pc.size);
+    return texelFetch(hudDepth, i, 0).r < HAND ? texture(worldColor, uv) : texture(hudColor, uv);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.size.x || px.y >= pc.size.y) return;
+
+    vec4 fin = texelFetch(finalColor, px, 0);
+    vec4 hud = texelFetch(hudColor, px, 0);
+    if (any(greaterThan(abs(fin - hud), vec4(0.5 / 255.0))) || texelFetch(hudDepth, px, 0).r < HAND) {
+        imageStore(outImage, px, fin);
+        return;
+    }
+
+    vec2 x = vec2(px) + 0.5;
+    vec2 lo = vec2(0.5), hi = vec2(pc.size) - 0.5;
+
+    bool found = false;
+    float bestZ = 1.0e9;
+    vec2 best = x;
+    float backD = -1.0;
+    vec2 back = x;
+
+    for (int seed = 0; seed < 2; seed++) {
+        vec2 s = x;
+        if (seed == 1) s = x - (forwardMap(x, 1.0).xy - x);
+        s = clamp(s, lo, hi);
+        for (int it = 0; it < pc.iterations; it++) {
+            vec3 t = forwardMap(s, depthAt(s));
+            vec2 e = x - t.xy;
+            if (dot(e, e) < 0.01) break;
+            s = clamp(s + e, lo, hi);
+        }
+        float d = depthAt(s);
+        vec3 t = forwardMap(s, d);
+        vec2 e = x - t.xy;
+        if (dot(e, e) < 0.5) {
+            if (t.z < bestZ) { bestZ = t.z; best = s; found = true; }
+        } else if (d > backD) {
+            backD = d; back = s;
+        }
+    }
+
+    // Disocclusion: no source surface lands here; the background next to it is the best guess.
+    vec4 color = sourceColor(found ? best : floor(back) + 0.5);
+    if ((pc.flags & 1) != 0) color.rgb = mix(color.rgb, vec3(0.0, 0.0, 1.0), 0.15);
+    imageStore(outImage, px, color);
+}

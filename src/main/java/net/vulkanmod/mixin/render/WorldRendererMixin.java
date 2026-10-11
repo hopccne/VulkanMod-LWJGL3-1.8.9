@@ -7,6 +7,7 @@ import net.minecraft.entity.Entity;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.FrustumCuller;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.framegen.FrameGen;
 import net.vulkanmod.vulkan.render.EntityInstanceRenderer;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
@@ -68,6 +69,9 @@ public class WorldRendererMixin {
         // Begin entity instance collection for this frame
         EntityInstanceRenderer.getInstance().beginFrame();
 
+        // The camera of this frame is final from here on: frame generation interpolates towards it.
+        FrameGen.onCamera(VRenderSystem.getCurrentProjection(), VRenderSystem.getCurrentModelView(), x, y, z);
+
     }
 
     // renderEntities also runs after camera setup — sync again in case
@@ -76,6 +80,7 @@ public class WorldRendererMixin {
     private void onRenderEntities(Entity camera, CameraView frustum, float tickDelta, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.syncModelViewFromGL();
+        FrameGen.checkpoint(false);
     }
 
     @Inject(method = "renderLayer", at = @At("HEAD"))
@@ -86,5 +91,7 @@ public class WorldRendererMixin {
         // Sync fog color from GL state — MC's setupFog() has already run by this point,
         // so GL_FOG_COLOR matches the sky color for this tick
         VRenderSystem.syncFogFromGL();
+
+        FrameGen.checkpoint(false);
     }
 }

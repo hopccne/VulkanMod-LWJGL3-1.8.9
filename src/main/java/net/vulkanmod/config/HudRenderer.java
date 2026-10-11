@@ -104,7 +104,12 @@ public final class HudRenderer {
         LINES.clear();
 
         if (element == VulkanModConfig.HUD_FPS) {
-            LINES.add(MinecraftClient.getCurrentFps() + " FPS");
+            if (net.vulkanmod.vulkan.framegen.FrameGen.active()) {
+                int gen = net.vulkanmod.vulkan.framegen.FrameGen.generatedPerSecond();
+                LINES.add((MinecraftClient.getCurrentFps() + gen) + " FPS (" + gen + " generated)");
+            } else {
+                LINES.add(MinecraftClient.getCurrentFps() + " FPS");
+            }
         } else if (element == VulkanModConfig.HUD_COORDS) {
             if (mc.player == null) {
                 LINES.add("0.0 0.0 0.0");

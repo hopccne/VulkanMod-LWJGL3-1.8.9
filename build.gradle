@@ -5,8 +5,15 @@ plugins {
     id "org.jetbrains.kotlin.jvm" version "1.6.10"
 }
 
-sourceCompatibility = JavaVersion.VERSION_11
-targetCompatibility = JavaVersion.VERSION_11
+// The JDK the compilers run on. Deliberately not "whatever launched Gradle": the Kotlin 1.6.10
+// compiler runs in process and cannot parse a version string like "26.0.2.1", so building with a
+// recent JDK failed with IllegalArgumentException before it compiled a single file. A toolchain
+// forks javac and the Kotlin daemon onto a fixed JDK, so the JDK used to invoke Gradle no longer
+// decides whether the build works.
+//
+// Override with -Pjava_toolchain=11 if that is the only JDK available; Gradle will provision one
+// if it is not installed.
+def javaToolchainVersion = (project.findProperty('java_toolchain') ?: '17') as Integer
 
 archivesBaseName = project.archives_base_name
 version = project.mod_version
@@ -37,14 +44,31 @@ loom {
 import org.gradle.internal.os.OperatingSystem
 
 project.ext.lwjglVersion = "3.3.1"
-switch (OperatingSystem.current()) {
-    case OperatingSystem.LINUX:
-        project.ext.lwjglNatives = "natives-linux"
-        break
-    case OperatingSystem.WINDOWS:
-        project.ext.lwjglNatives = "natives-windows"
-        break
-}
+
+// Which platforms' LWJGL natives are bundled.
+//
+// This used to be a single classifier picked from the machine doing the build, which meant a jar
+// built on Linux carried only Linux binaries. Anyone else got "Could not initialize class
+// org.lwjgl.system.Library" -- LWJGL's loader failing to find a native for their platform, with
+// nothing in the message naming the platform or this mod. macOS was not in the switch at all, so a
+// build there produced a null classifier.
+//
+// The jar now carries every platform and LWJGL picks the right one at runtime, so one file works
+// everywhere. Trim it with -Plwjgl_platforms=natives-windows,natives-linux if size matters; the
+// host's own platform is always added so runClient keeps working.
+project.ext.lwjglPlatforms = {
+    def requested = project.findProperty("lwjgl_platforms")
+    def platforms = requested
+            ? requested.split(",").collect { it.trim() }.findAll { it }
+            : ["natives-windows", "natives-linux", "natives-macos", "natives-macos-arm64"]
+
+    def host = OperatingSystem.current().isWindows() ? "natives-windows"
+             : OperatingSystem.current().isMacOsX() ? "natives-macos"
+             : "natives-linux"
+    if (!platforms.contains(host)) platforms += host
+
+    return platforms.unique()
+}()
 
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
@@ -63,10 +87,12 @@ dependencies {
     implementation "org.lwjgl:lwjgl-glfw"
     implementation "org.lwjgl:lwjgl-openal"
     implementation "org.lwjgl:lwjgl-opengl"
-    runtimeOnly "org.lwjgl:lwjgl::$lwjglNatives"
-    runtimeOnly "org.lwjgl:lwjgl-glfw::$lwjglNatives"
-    runtimeOnly "org.lwjgl:lwjgl-openal::$lwjglNatives"
-    runtimeOnly "org.lwjgl:lwjgl-opengl::$lwjglNatives"
+    lwjglPlatforms.each { platform ->
+        runtimeOnly "org.lwjgl:lwjgl::$platform"
+        runtimeOnly "org.lwjgl:lwjgl-glfw::$platform"
+        runtimeOnly "org.lwjgl:lwjgl-openal::$platform"
+        runtimeOnly "org.lwjgl:lwjgl-opengl::$platform"
+    }
     
     // LWJGL2's GLU, used by MC's TitleScreen panorama and GameRenderer (Project.gluPerspective).
     // A real install gets it from the launcher's library list, so it is only needed to make
@@ -84,11 +110,16 @@ dependencies {
     include(implementation("org.joml:joml:1.10.4"))
     include(implementation("org.lwjgl:lwjgl-shaderc:$lwjglVersion"))
     
-    // Vulkan doesn't need natives on Linux (it's in the driver)
-    // But include for Windows/Mac if they exist
-    // include(runtimeOnly("org.lwjgl:lwjgl-vulkan:$lwjglVersion:$lwjglNatives"))
-    include(runtimeOnly("org.lwjgl:lwjgl-vma:$lwjglVersion:$lwjglNatives"))
-    include(runtimeOnly("org.lwjgl:lwjgl-shaderc:$lwjglVersion:$lwjglNatives"))
+    lwjglPlatforms.each { platform ->
+        include(runtimeOnly("org.lwjgl:lwjgl-vma:$lwjglVersion:$platform"))
+        include(runtimeOnly("org.lwjgl:lwjgl-shaderc:$lwjglVersion:$platform"))
+
+        // Vulkan itself ships a native only on macOS, where the loader is MoltenVK rather than a
+        // system driver. Asking for it on Windows or Linux would fail to resolve.
+        if (platform.startsWith("natives-macos")) {
+            include(runtimeOnly("org.lwjgl:lwjgl-vulkan:$lwjglVersion:$platform"))
+        }
+    }
 }
 
 configurations.all {
@@ -108,15 +139,30 @@ processResources {
 // see http://yodaconditions.net/blog/fix-for-java-file-encoding-problems-with-gradle.html
 tasks.withType(JavaCompile).configureEach {
     it.options.encoding = "UTF-8"
-    if (JavaVersion.current().isJava9Compatible()) it.options.release = 11
+    // Java 8 bytecode, not 11.
+    //
+    // Mixin raises a target class to the class file version of the mixin being merged into it, so
+    // compiling this mod to version 55 quietly rewrote every Minecraft class it touches to 55 as
+    // well. On a Java 8 runtime the game then died loading MinecraftClient with
+    // UnsupportedClassVersionError, pointing at a vanilla class, with nothing naming this mod.
+    //
+    // release rather than source/target: it also compiles against the Java 8 API, which matters
+    // for ByteBuffer. Its position/limit/flip returned Buffer in 8 and were given covariant
+    // overrides in 9, so code built against a newer API links to methods a Java 8 runtime does not
+    // have and fails with NoSuchMethodError instead.
+    if (JavaVersion.current().isJava9Compatible()) it.options.release = 8
 }
 compileKotlin {
     kotlinOptions {
-        jvmTarget = "11"
+        jvmTarget = "1.8"
     }
 }
 
 java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(javaToolchainVersion)
+    }
+
     // Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
     // if it is present.
     // If you remove this line, sources will not be generated.

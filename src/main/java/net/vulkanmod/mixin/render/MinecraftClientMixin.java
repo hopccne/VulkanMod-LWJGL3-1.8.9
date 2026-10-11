@@ -34,6 +34,8 @@ public class MinecraftClientMixin {
     @Inject(method = "updateDisplay", at = @At("HEAD"))
     private void onUpdateDisplay(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
+        // Last point at which the generated frame can still go out before this real one.
+        net.vulkanmod.vulkan.framegen.FrameGen.checkpoint(true);
         Drawer drawer = Drawer.getInstance();
         drawer.endRenderPass();
         drawer.submitDraw();

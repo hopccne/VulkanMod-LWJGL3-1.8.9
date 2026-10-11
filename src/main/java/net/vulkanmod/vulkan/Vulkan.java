@@ -186,7 +186,12 @@ public class Vulkan {
     public static long getDepthImage(int frame) { return depthImages[frame % depthImages.length]; }
     public static long getDepthImageView(int frame) { return depthImageViews[frame % depthImageViews.length]; }
     public static int getDepthImageCount() { return depthImages.length; }
-    public static int getDepthFormat() { return findDepthFormat(); }
+    private static int depthFormatCache = -1;
+
+    public static int getDepthFormat() {
+        if (depthFormatCache < 0) depthFormatCache = findDepthFormat();
+        return depthFormatCache;
+    }
 
     private static long renderPass;
 
@@ -430,6 +435,15 @@ public class Vulkan {
             vkGetPhysicalDeviceMemoryProperties(physicalDevice, memoryProperties);
 
             deviceInfo = new DeviceInfo(physicalDevice, deviceProperties);
+
+            // Logged because it varies by driver and silently changes how uniforms are packed: a
+            // device reporting an alignment larger than the uniform block padded every upload past
+            // the end of the previous one, and the resulting crash named java.nio.Buffer with no
+            // hint that alignment was involved.
+            Initializer.LOGGER.info("[Vulkan] {} -- minUniformBufferOffsetAlignment {}, maxImageDimension2D {}",
+                    deviceInfo.deviceName,
+                    deviceProperties.limits().minUniformBufferOffsetAlignment(),
+                    deviceProperties.limits().maxImageDimension2D());
         }
     }
 
@@ -582,7 +596,14 @@ public class Vulkan {
             createInfo.imageColorSpace(surfaceFormat.colorSpace());
             createInfo.imageExtent(extent);
             createInfo.imageArrayLayers(1);
-            createInfo.imageUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+            // Frame generation copies the finished image out (TRANSFER_SRC) and writes its own frames in
+            // (TRANSFER_DST). Only declared when the option is on and the surface allows it, and only for
+            // 32-bit formats, which the bitwise RGBA8 copies of FrameGen require.
+            int transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            frameGenConfigured = net.vulkanmod.vulkan.framegen.FrameGen.wanted()
+                    && (swapChainSupport.capabilities.supportedUsageFlags() & transfer) == transfer
+                    && isFourByteColor(swapChainImageFormat);
+            createInfo.imageUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (frameGenConfigured ? transfer : 0));
 
             QueueFamilyIndices indices = findQueueFamilies(physicalDevice);
 
@@ -638,6 +659,23 @@ public class Vulkan {
     }
 
     private static void createRenderPass() {
+        boolean hzb = net.vulkanmod.vulkan.compute.HZBCulling.ENABLED;
+        // Depth is only kept when something reads it back: the hierarchical-Z pass reduces it into the
+        // depth pyramid. With HZB off nothing does, and STORE would write the whole depth image out to
+        // memory at the end of every render pass for no reader.
+        renderPass = buildRenderPass(VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_UNDEFINED, hzb);
+        // Frame generation ends the pass before the hand to copy the world out, so the first half has
+        // to keep its depth, and the second half resumes from what is there.
+        renderPassStoreDepth = buildRenderPass(VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_UNDEFINED, true);
+        // Kept as well: the second copy (after the hand) reads the hand's depth.
+        renderPassResume = buildRenderPass(VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
+    }
+
+    /** All three passes share formats and samples, so pipelines and framebuffers work with any of them. */
+    private static long buildRenderPass(int loadOp, int colorInitial, int depthInitial, boolean storeDepth) {
 
         try(MemoryStack stack = stackPush()) {
 
@@ -648,14 +686,12 @@ public class Vulkan {
             VkAttachmentDescription colorAttachment = attachments.get(0);
             colorAttachment.format(swapChainImageFormat);
             colorAttachment.samples(VK_SAMPLE_COUNT_1_BIT);
-            colorAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
+            colorAttachment.loadOp(loadOp);
             colorAttachment.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
             colorAttachment.stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE);
             colorAttachment.stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE);
-            colorAttachment.initialLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+            colorAttachment.initialLayout(colorInitial);
             colorAttachment.finalLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-
-            int y = attachments.get(0).samples();
 
             VkAttachmentReference colorAttachmentRef = attachmentRefs.get(0);
             colorAttachmentRef.attachment(0);
@@ -666,17 +702,11 @@ public class Vulkan {
             VkAttachmentDescription depthAttachment = attachments.get(1);
             depthAttachment.format(findDepthFormat());
             depthAttachment.samples(VK_SAMPLE_COUNT_1_BIT);
-            depthAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
-            // Only kept when something reads it back: the hierarchical-Z pass reduces it into the
-            // depth pyramid. With HZB off nothing does, and STORE would write the whole depth
-            // image out to memory at the end of every render pass for no reader -- a full screen
-            // write per frame whose cost is the same whether the scene is one block or a city.
-            depthAttachment.storeOp(net.vulkanmod.vulkan.compute.HZBCulling.ENABLED
-                    ? VK_ATTACHMENT_STORE_OP_STORE
-                    : VK_ATTACHMENT_STORE_OP_DONT_CARE);
+            depthAttachment.loadOp(loadOp);
+            depthAttachment.storeOp(storeDepth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE);
             depthAttachment.stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE);
             depthAttachment.stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE);
-            depthAttachment.initialLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+            depthAttachment.initialLayout(depthInitial);
             depthAttachment.finalLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
             VkAttachmentReference depthAttachmentRef = attachmentRefs.get(1);
@@ -709,8 +739,14 @@ public class Vulkan {
                 throw new RuntimeException("Failed to create render pass");
             }
 
-            renderPass = pRenderPass.get(0);
+            return pRenderPass.get(0);
         }
+    }
+
+    private static boolean isFourByteColor(int format) {
+        return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB
+                || format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB
+                || format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 || format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
     }
 
     private static void createDepthResources() {
@@ -736,9 +772,11 @@ public class Vulkan {
                         // Declaring it unconditionally lets drivers fall back to an uncompressed
                         // depth layout, since a sampled image has to be readable by anything --
                         // which costs depth bandwidth on every draw of every frame.
-                        net.vulkanmod.vulkan.compute.HZBCulling.ENABLED
+                        (net.vulkanmod.vulkan.compute.HZBCulling.ENABLED
                                 ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
-                                : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+                                // Frame generation copies the world's depth out before the hand clears it.
+                                | (frameGenConfigured ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                         pDepthImage,
                         pDepthImageMemory);
@@ -1264,6 +1302,22 @@ public class Vulkan {
     {
         return renderPass;
     }
+
+    private static long renderPassStoreDepth, renderPassResume;
+    private static boolean frameGenConfigured;
+
+    /** The pass a frame starts with: it keeps its depth when frame generation copies it out. */
+    public static long getFrameRenderPass() {
+        return net.vulkanmod.vulkan.framegen.FrameGen.active() ? renderPassStoreDepth : renderPass;
+    }
+
+    /** Continues a frame whose pass was ended to copy the world out (LOAD instead of CLEAR). */
+    public static long getResumeRenderPass() { return renderPassResume; }
+
+    /** The swapchain and depth buffers were created with the usage frame generation needs. */
+    public static boolean isFrameGenConfigured() { return frameGenConfigured; }
+
+
 
     public static List<Long> getSwapChainFramebuffers()
     {

@@ -105,6 +105,15 @@ public final class VulkanModConfig {
             "entityShadowFade", "Shadow Distance Fade",
             "Fade entity shadows out with distance instead of drawing them all", true);
 
+    public static final Option FRAME_GEN = add(Option.Category.PERFORMANCE,
+            "frameGen", "Frame Generation",
+            "An extra frame between real ones: the last frame moved to the camera half way to the next. No added input lag", false);
+
+    public static final Option FRAME_GEN_TINT = add(Option.Category.PERFORMANCE,
+            "frameGenTint", "Frame Gen Debug Tint",
+            "Tints the generated frames so you can tell them apart from the real ones", false)
+            .requires(FRAME_GEN);
+
     // === Animations, restoring 1.7 poses ===
 
     public static final Option ARC_POSITION = add(Option.Category.ANIMATIONS,

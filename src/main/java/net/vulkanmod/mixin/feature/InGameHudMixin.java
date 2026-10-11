@@ -24,6 +24,19 @@ public class InGameHudMixin {
 
     @Shadow private long heartJumpEndTick;
 
+    /**
+     * Frame generation, point B: the hand and the full screen overlays (vignette, pumpkin, nausea) are
+     * drawn, the hotbar and everything after it are not. The spectator check is the first call after
+     * those overlays.
+     */
+    @Inject(method = "render(F)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/network/ClientPlayerInteractionManager;isSpectator()Z", ordinal = 0))
+    private void vulkanmodFrameGenCapture(float tickDelta, CallbackInfo ci) {
+        if (!net.vulkanmod.Initializer.vulkanReady) return;
+        net.vulkanmod.vulkan.framegen.FrameGen.checkpoint(false);
+        net.vulkanmod.vulkan.Drawer.getInstance().captureForFrameGen(true);
+    }
+
     @Inject(method = "renderBossBar", at = @At("HEAD"), cancellable = true)
     private void vulkanmodBossBar(CallbackInfo ci) {
         if (!VulkanModConfig.BOSS_BAR.value) ci.cancel();

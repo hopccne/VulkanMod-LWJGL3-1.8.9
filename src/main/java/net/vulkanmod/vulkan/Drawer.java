@@ -608,7 +608,7 @@ public class Drawer {
 
             VkRenderPassBeginInfo renderPassInfo = VkRenderPassBeginInfo.callocStack(stack);
             renderPassInfo.sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-            renderPassInfo.renderPass(getRenderPass());
+            renderPassInfo.renderPass(Vulkan.getFrameRenderPass());
 
             VkRect2D renderArea = VkRect2D.callocStack(stack);
             renderArea.offset(VkOffset2D.callocStack(stack).set(0, 0));
@@ -649,6 +649,7 @@ public class Drawer {
             activeCommandBuffers[imageIndex] = true;
             renderPassStarted = true;
         }
+        net.vulkanmod.vulkan.framegen.FrameGen.onFrameStart();
         if (PerformanceProfiler.ENABLED) {
             PerformanceProfiler.cmdBufferSetupNs += PerformanceProfiler.now() - tCmdSetup;
         }
@@ -656,6 +657,44 @@ public class Drawer {
         if (PerformanceProfiler.ENABLED) {
             PerformanceProfiler.initiateRenderPassTotalNs += PerformanceProfiler.now() - tPassStart;
         }
+    }
+
+    /**
+     * Copies the frame out for frame generation: between the world and the hand (hud = false), and
+     * between the full screen overlays and the HUD (hud = true).
+     *
+     * <p>A copy cannot happen inside a render pass, so the pass is ended here and resumed with a
+     * LOAD variant of the same pass (compatible, so every pipeline, binding and dynamic state set so
+     * far stays valid). Everything batched until now is flushed first so it lands before the copy.
+     */
+    public void captureForFrameGen(boolean hud) {
+        if (skipRendering || !renderPassStarted) return;
+        if (!net.vulkanmod.vulkan.framegen.FrameGen.canCapture(hud)) return;
+
+        flushTerrainBatch();
+        EntityInstanceRenderer.getInstance().flushFrame(this);
+
+        VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
+        vkCmdEndRenderPass(commandBuffer);
+
+        net.vulkanmod.vulkan.framegen.FrameGen.capture(commandBuffer, imageIndex, hud);
+
+        try (MemoryStack stack = stackPush()) {
+            VkRenderPassBeginInfo info = VkRenderPassBeginInfo.callocStack(stack);
+            info.sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+            info.renderPass(Vulkan.getResumeRenderPass());
+            info.framebuffer(getSwapChainFramebuffers().get(imageIndex));
+            VkRect2D area = VkRect2D.callocStack(stack);
+            area.offset(VkOffset2D.callocStack(stack).set(0, 0));
+            area.extent(getSwapchainExtent());
+            info.renderArea(area);
+            vkCmdBeginRenderPass(commandBuffer, info, VK_SUBPASS_CONTENTS_INLINE);
+
+            vkCmdSetViewport(commandBuffer, 0, Vulkan.viewport(stack));
+            vkCmdSetScissor(commandBuffer, 0, Vulkan.scissor(stack));
+            vkCmdSetDepthBias(commandBuffer, 0.0F, 0.0F, 0.0F);
+        }
+        invalidateLayerCache();
     }
 
     public void endRenderPass() {
@@ -675,6 +714,9 @@ public class Drawer {
         VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);
 
         vkCmdEndRenderPass(commandBuffer);
+
+        // The finished image, hand and HUD included: frame generation keeps those screen-attached.
+        net.vulkanmod.vulkan.framegen.FrameGen.captureFinal(commandBuffer, imageIndex);
 
         PerformanceProfiler.endGpuFrame(commandBuffer, currentFrame);
 
@@ -862,6 +904,7 @@ public class Drawer {
             }
 
             currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+            net.vulkanmod.vulkan.framegen.FrameGen.onRealPresent();
         }
 
         if (PerformanceProfiler.ENABLED) {
@@ -871,6 +914,7 @@ public class Drawer {
     }
 
     private void recreateSwapChain() {
+        net.vulkanmod.vulkan.framegen.FrameGen.invalidate();
         // Close any open transfer recording first: the wait below recycles the transfer pool, and
         // a buffer still being recorded into would be handed out again underneath us.
         TransferQueue.endRecording();
