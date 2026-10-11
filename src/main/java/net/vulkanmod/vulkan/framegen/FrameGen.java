@@ -46,7 +46,7 @@ public final class FrameGen {
     private FrameGen() {}
 
     private static final int SLOTS = 2;
-    private static final int ITERATIONS = 3;
+    private static final int ITERATIONS = 8;
 
     // GPU resources
     private static boolean failed, ready;
