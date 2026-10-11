@@ -27,17 +27,37 @@ public class ComputePipeline {
     private final int maxDescriptorSets;
 
     public ComputePipeline(String shaderPath, DescriptorBinding[] bindings, int pushConstantSize, int maxSets) {
+        this(shaderPath, "", bindings, pushConstantSize, maxSets);
+    }
+
+    /** defines: lines inserted right after the #version line (e.g. "#define X\n"). */
+    public ComputePipeline(String shaderPath, String defines, DescriptorBinding[] bindings, int pushConstantSize, int maxSets) {
         this.maxDescriptorSets = maxSets;
-        createShaderModule(shaderPath);
+        createShaderModule(shaderPath, defines);
         createDescriptorSetLayout(bindings);
         createPipelineLayout(pushConstantSize);
         createPipeline();
         createDescriptorPool(bindings, maxSets);
     }
 
-    private void createShaderModule(String shaderPath) {
-        ShaderSPIRVUtils.SPIRV spirv = ShaderSPIRVUtils.compileShaderFile(
-                shaderPath, ShaderSPIRVUtils.ShaderKind.COMPUTE_SHADER);
+    private void createShaderModule(String shaderPath, String defines) {
+        ShaderSPIRVUtils.SPIRV spirv;
+        if (defines.isEmpty()) {
+            spirv = ShaderSPIRVUtils.compileShaderFile(shaderPath, ShaderSPIRVUtils.ShaderKind.COMPUTE_SHADER);
+        } else {
+            String source;
+            try (java.io.InputStream in = ComputePipeline.class.getResourceAsStream("/assets/vulkanmod/shaders/" + shaderPath)) {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                source = new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            } catch (java.io.IOException | NullPointerException e) {
+                throw new RuntimeException("Cannot read compute shader " + shaderPath, e);
+            }
+            int nl = source.indexOf('\n');
+            source = source.substring(0, nl + 1) + defines + source.substring(nl + 1);
+            spirv = ShaderSPIRVUtils.compileShader(shaderPath, source, ShaderSPIRVUtils.ShaderKind.COMPUTE_SHADER);
+        }
 
         try (MemoryStack stack = stackPush()) {
             VkShaderModuleCreateInfo createInfo = VkShaderModuleCreateInfo.callocStack(stack);

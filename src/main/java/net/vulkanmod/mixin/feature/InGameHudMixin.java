@@ -33,7 +33,6 @@ public class InGameHudMixin {
             target = "Lnet/minecraft/client/network/ClientPlayerInteractionManager;isSpectator()Z", ordinal = 0))
     private void vulkanmodFrameGenCapture(float tickDelta, CallbackInfo ci) {
         if (!net.vulkanmod.Initializer.vulkanReady) return;
-        net.vulkanmod.vulkan.framegen.FrameGen.checkpoint(false);
         net.vulkanmod.vulkan.Drawer.getInstance().captureForFrameGen(true);
     }
 

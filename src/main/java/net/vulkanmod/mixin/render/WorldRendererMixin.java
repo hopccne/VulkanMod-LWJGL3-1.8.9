@@ -69,7 +69,8 @@ public class WorldRendererMixin {
         // Begin entity instance collection for this frame
         EntityInstanceRenderer.getInstance().beginFrame();
 
-        // The camera of this frame is final from here on: frame generation interpolates towards it.
+        // The camera of this frame is final from here on: frame generation interpolates towards it, and makes
+        // the frame in between right here (the presenter decides when it is shown).
         FrameGen.onCamera(VRenderSystem.getCurrentProjection(), VRenderSystem.getCurrentModelView(), x, y, z);
 
     }
@@ -80,7 +81,6 @@ public class WorldRendererMixin {
     private void onRenderEntities(Entity camera, CameraView frustum, float tickDelta, CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
         VRenderSystem.syncModelViewFromGL();
-        FrameGen.checkpoint(false);
     }
 
     @Inject(method = "renderLayer", at = @At("HEAD"))
@@ -91,7 +91,5 @@ public class WorldRendererMixin {
         // Sync fog color from GL state — MC's setupFog() has already run by this point,
         // so GL_FOG_COLOR matches the sky color for this tick
         VRenderSystem.syncFogFromGL();
-
-        FrameGen.checkpoint(false);
     }
 }

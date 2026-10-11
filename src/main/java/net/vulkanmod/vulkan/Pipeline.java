@@ -738,7 +738,12 @@ public class Pipeline {
     public static void processPendingDescriptorInvalidation() {
         if (!descriptorInvalidationPending) return;
         descriptorInvalidationPending = false;
-        vkDeviceWaitIdle(device);
+        net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+        try {
+            vkDeviceWaitIdle(device);
+        } finally {
+            net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+        }
         invalidateAllDescriptorSets();
     }
 

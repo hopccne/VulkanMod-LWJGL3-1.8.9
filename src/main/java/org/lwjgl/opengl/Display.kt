@@ -97,9 +97,28 @@ object Display {
         return buffer
     }
 
+    /** A resize seen by [pollInputLate], handed to the next [update] so that wasResized() still reports it. */
+    private var resizedLate = false
+
+    /**
+     * Reads the input again in the middle of a frame (VulkanMod's late input sampling): the same as
+     * update() but without presenting and without dropping a resize that only this poll saw.
+     */
+    @JvmStatic
+    fun pollInputLate() {
+        val before = window_resized
+        window_resized = false
+        GLFW.glfwPollEvents()
+        if (window_resized) resizedLate = true
+        window_resized = before || window_resized
+        if (Mouse.isCreated()) Mouse.poll()
+        if (Keyboard.isCreated()) Keyboard.poll()
+    }
+
     @JvmStatic
     fun update() {
-        window_resized = false
+        window_resized = resizedLate
+        resizedLate = false
         GLFW.glfwPollEvents()
         if ( Mouse.isCreated() ) {
             Mouse.poll()

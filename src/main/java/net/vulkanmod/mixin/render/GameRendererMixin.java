@@ -39,7 +39,6 @@ public class GameRendererMixin {
     @Inject(method = "renderWorld(IFJ)V", at = @At(value = "CONSTANT", args = "stringValue=hand"))
     private void captureWorldForFrameGen(int anaglyphFilter, float tickDelta, long limitTime, CallbackInfo ci) {
         if (!net.vulkanmod.Initializer.vulkanReady) return;
-        net.vulkanmod.vulkan.framegen.FrameGen.checkpoint(false);
         net.vulkanmod.vulkan.Drawer.getInstance().captureForFrameGen(false);
     }
 

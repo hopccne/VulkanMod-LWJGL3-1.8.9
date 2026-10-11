@@ -138,7 +138,12 @@ public class HZBCulling {
             // Descriptor sets are rewritten every frame, so they pick up the new views on their
             // own -- only their count matters, and that is what generation tracks.
             VkDevice device = Vulkan.getDevice();
-            vkDeviceWaitIdle(device);
+            net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+            try {
+                vkDeviceWaitIdle(device);
+            } finally {
+                net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+            }
             for (long view : pyramidMipViews) vkDestroyImageView(device, view, null);
             vkDestroyImageView(device, pyramidFullView, null);
             vkDestroySampler(device, pyramidSampler, null);

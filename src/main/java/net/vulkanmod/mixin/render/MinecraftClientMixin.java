@@ -34,11 +34,15 @@ public class MinecraftClientMixin {
     @Inject(method = "updateDisplay", at = @At("HEAD"))
     private void onUpdateDisplay(CallbackInfo ci) {
         if (!Initializer.vulkanReady) return;
-        // Last point at which the generated frame can still go out before this real one.
-        net.vulkanmod.vulkan.framegen.FrameGen.checkpoint(true);
         Drawer drawer = Drawer.getInstance();
         drawer.endRenderPass();
         drawer.submitDraw();
+    }
+
+    /** updateDisplay ends with Display.update, which reads the input: its time, for the latency statistics. */
+    @Inject(method = "updateDisplay", at = @At("RETURN"))
+    private void onInputPolled(CallbackInfo ci) {
+        net.vulkanmod.vulkan.framegen.FrameGen.inputPolled();
     }
 
     @Inject(method = "stop", at = @At("HEAD"))

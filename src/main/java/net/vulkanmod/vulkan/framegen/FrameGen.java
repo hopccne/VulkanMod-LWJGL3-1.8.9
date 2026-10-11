@@ -18,8 +18,17 @@ import org.lwjgl.vulkan.*;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
+import java.util.Arrays;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.system.MemoryUtil.NULL;
 import static org.lwjgl.vulkan.KHRSwapchain.*;
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -28,58 +37,86 @@ import static org.lwjgl.vulkan.VK10.*;
  *
  * <p>The generated frame is the last real frame reprojected to the camera half way between that
  * frame and the next. Both cameras are exact: the next frame's camera is computed from real input
- * at the start of that frame, before any of its rendering, so nothing has to be predicted and no
- * frame is held back (no added latency, unlike interpolation of images). The generated frame is
- * presented half way through the next frame's work, which is when it belongs on screen.
+ * at the start of that frame, so nothing is predicted and no real frame is held back.
  *
- * <p>What is exact and what is not: the world in 1.8.9 is static apart from entities and its
- * lighting is baked into the vertices, so terrain and sky reproject exactly. Disoccluded pixels have
- * no source and take the background next to them; moving entities and animated textures are half a
- * frame behind. The hand, the HUD and open screens are screen-attached and are copied as they were.
+ * <p><b>Geometry</b> (framegen.comp). The source of every output pixel lies on a fixed line,
+ * n(d) = x' + d·k, parametrised by the source depth itself; it is found by secant steps (one depth
+ * read each), with a certificate on tile minimum depths that no nearer surface was missed.
  *
- * <p>Everything runs on the client thread: the extra frame is recorded, submitted and presented
- * from a checkpoint inside the next real frame, so no queue is shared between threads. When the
- * swapchain has no free image the generated frame is skipped instead of waiting for one.
+ * <p><b>Captures.</b> A (world before the hand: colour and depth) and B (before the HUD: colour and
+ * depth) are copies; at the end of the frame one compute pass (framegen_resolve.comp) reads the
+ * finished image where it is and classifies every pixel for the generated frame (world, hand, opaque
+ * HUD, inverted crosshair, multiplicative overlay), and computes the tile minimum depths.
+ *
+ * <p><b>Timing.</b> The extra frame is made as soon as the next frame's camera is known, so on the
+ * GPU it runs right behind the last real frame. A presenter thread issues every present (real and
+ * generated, in display order) and shows the generated one half a real period after the real frame
+ * finished on the GPU (known from an empty submission's fence right behind it).
+ *
+ * <p><b>Latency.</b> The input is read again right after the CPU waited for the GPU at the start of a
+ * frame, and the time from the input read to the frame finishing on the GPU is measured for real and
+ * generated frames (also with frame generation off).
  */
 public final class FrameGen {
 
     private FrameGen() {}
 
-    private static final int SLOTS = 2;
+    /**
+     * Guards the queues and the swapchain, which the presenter thread uses too. Held only around calls
+     * that do not block (submits, presents, acquires with a zero timeout, waits for idle).
+     */
+    public static final ReentrantLock QUEUE_LOCK = new ReentrantLock();
+
+    private static final int SLOTS = 3;
     private static final int ITERATIONS = 8;
+    private static final int MAX_FRAMES = 8;
+    private static final int MARKERS = 6;
+
+    private static final int F_TINT = 1, F_SWAP_RB = 4;
 
     // GPU resources
-    private static boolean failed, ready;
+    private static volatile boolean failed;
+    private static boolean ready;
     private static int width, height;
-    // A: the world before the hand.  B: after the hand and the full screen overlays, before the HUD.
+    private static boolean direct;
     private static long worldImage, worldMem, worldView;
     private static long depthImage, depthMem, depthView;
     private static long hudImage, hudMem, hudView;
     private static long hudDepthImage, hudDepthMem, hudDepthView;
-    private static long finalImage, finalMem, finalView;
+    private static long overlayImage, overlayMem, overlayView;
     private static long outImage, outMem, outView;
+    private static long tileImage, tileMem, tileView, minImage, minMem, minView;
+    private static int tilesX, tilesY;
+    /** Capture images are in SHADER_READ_ONLY_OPTIMAL, overlay/tile/min in GENERAL, once written. */
+    private static boolean capInit, minInit;
     private static long linearSampler, nearestSampler;
-    private static ComputePipeline pipeline;
+    private static ComputePipeline pipeline, resolvePipeline, reducePipeline;
     private static final long[] sets = new long[SLOTS];
+    private static final long[] resolveSets = new long[MAX_FRAMES], reduceSets = new long[MAX_FRAMES];
     private static final VkCommandBuffer[] cmds = new VkCommandBuffer[SLOTS];
     private static final long[] acquireSem = new long[SLOTS], doneSem = new long[SLOTS], fences = new long[SLOTS];
+    private static final AtomicIntegerArray slotBusy = new AtomicIntegerArray(SLOTS);
     private static int slot = 0;
-    /** The capture images are in SHADER_READ_ONLY_OPTIMAL once written for the first time. */
-    private static boolean worldInit, depthInit, hudInit, hudDepthInit, finalInit;
+    private static boolean syncCreated;
 
     // Per frame state
     private static final Camera prev = new Camera(), cur = new Camera();
-    /** The captures and {@link #prev} describe the last real frame that reached the screen. */
     private static boolean prevValid;
     private static boolean capturedWorld, capturedHud, capturedFinal;
-    /** A generated frame is owed for the real frame being recorded. */
     private static boolean pending;
 
-    // Pacing (nanoseconds)
-    private static long lastPresent = 0, interval = 16_666_666L, genCost = 300_000L;
+    // GPU timings: per slot 2 for the generated frame, per frame index 2 per capture spot
+    private static long queryPool;
+    private static double tsPeriodNs;
+    private static final boolean[][] stamped = new boolean[MAX_FRAMES][3];
 
-    // Statistics for the HUD
-    private static int genCount, realCount, skipped;
+    // Statistics
+    private static int genCount, realCount, skippedBusy, skippedImage;
+    private static long captureNs, captureN;
+    private static final AtomicLong genGpuNs = new AtomicLong(), genGpuN = new AtomicLong(),
+            offsetNs = new AtomicLong(), offsetN = new AtomicLong(),
+            realLatNs = new AtomicLong(), realLatN = new AtomicLong(),
+            genLatNs = new AtomicLong(), genLatN = new AtomicLong();
     private static long secondStart = 0;
     private static int genPerSecond, realPerSecond;
 
@@ -88,6 +125,7 @@ public final class FrameGen {
         final Matrix4d proj = new Matrix4d(), view = new Matrix4d();
         double x, y, z;
         boolean valid;
+        long inputTime;
 
         void set(Matrix4f p, Matrix4f v, double x, double y, double z) {
             proj.set(p);
@@ -98,7 +136,7 @@ public final class FrameGen {
 
         void copy(Camera o) {
             proj.set(o.proj); view.set(o.view);
-            x = o.x; y = o.y; z = o.z; valid = o.valid;
+            x = o.x; y = o.y; z = o.z; valid = o.valid; inputTime = o.inputTime;
         }
     }
 
@@ -122,74 +160,105 @@ public final class FrameGen {
 
     public static int realPerSecond() { return realPerSecond; }
 
+    // ------------------------------------------------------------------ input
+
+    private static volatile long lastInputPoll;
+    private static long frameInputTime;
+
+    /** Minecraft read the input (Display.update, right after the frame was submitted). */
+    public static void inputPolled() {
+        lastInputPoll = System.nanoTime();
+    }
+
+    /**
+     * Start of a frame, right after the CPU waited for the GPU and before anything is recorded: reads
+     * the input again, so that the frame's camera is made from the newest input. Same as Minecraft
+     * reading it a little later at the same point between frames.
+     */
+    public static void lateInput() {
+        if (!VulkanModConfig.LATE_INPUT.value) return;
+        org.lwjgl.opengl.Display.pollInputLate();
+        lastInputPoll = System.nanoTime();
+    }
+
     // ------------------------------------------------------------------ frame hooks
 
-    /** Start of a real frame, after its swapchain image is acquired. */
+    /** Start of a real frame, after its swapchain image is acquired and its frame fence waited. */
     public static void onFrameStart() {
-        // The option changed: the swapchain (transfer usage) and depth buffers need recreating.
-        // Compared with the same predicate the swapchain was created with, or a failure would ask for
-        // a recreation every frame.
+        // The option changed: the swapchain (usage) and depth buffers need recreating. Compared with the
+        // same predicate the swapchain was created with, or a failure would recreate every frame.
         if (wanted() != Vulkan.isFrameGenConfigured()) Drawer.shouldRecreate = true;
-
+        readCaptureTimings();
         capturedWorld = false;
         capturedHud = false;
         capturedFinal = false;
         cur.valid = false;
+        frameInputTime = 0;
         pending = active() && prevValid;
     }
 
-    /** The camera of the real frame being recorded, known before any of its geometry is drawn. */
-    public static void onCamera(Matrix4f proj, Matrix4f view, double x, double y, double z) {
-        if (!active() || cur.valid) return;
-        cur.set(proj, view, x, y, z);
-    }
-
     /**
-     * Called at a few points spread over the real frame's work. Generates the extra frame at the
-     * first one that is late enough for it to land half way between the last real frame and this one.
-     *
-     * @param lastChance the real frame is about to be submitted
+     * The camera of the real frame being recorded, known before any of its geometry is drawn. The
+     * generated frame between the last real frame and this one is made here; the presenter decides
+     * when it is shown.
      */
-    public static void checkpoint(boolean lastChance) {
-        if (!pending || !cur.valid || !prev.valid) return;
-        long now = System.nanoTime();
-        long since = now - lastPresent;
-        if (!lastChance && since < interval / 2 - genCost) return;
+    public static void onCamera(Matrix4f proj, Matrix4f view, double x, double y, double z) {
+        if (frameInputTime == 0) frameInputTime = lastInputPoll;
+        if (!active() || cur.valid || proj == null || view == null) return;
+        cur.set(proj, view, x, y, z);
+        cur.inputTime = frameInputTime;
+        if (!pending || !prev.valid) return;
         pending = false;
-        // Too late to be half way: presenting it right before the real frame would only add judder.
-        if (lastChance && since > interval * 3 / 4) {
-            skipped++;
-            return;
-        }
-        long t0 = System.nanoTime();
         try {
             generate();
         } catch (RuntimeException e) {
             failed = true;
             Initializer.LOGGER.error("[FrameGen] disabled after an error", e);
         }
-        genCost += ((System.nanoTime() - t0) - genCost) / 8;
     }
 
-    /** After the real frame was presented. */
+    /** After the real frame was submitted and its present issued or handed to the presenter. */
     public static void onRealPresent() {
         long now = System.nanoTime();
-        if (lastPresent != 0) {
-            long dt = Math.max(2_000_000L, Math.min(100_000_000L, now - lastPresent));
-            interval += (dt - interval) / 8;
-        }
-        lastPresent = now;
         prevValid = active() && capturedWorld && capturedHud && capturedFinal && cur.valid;
         if (prevValid) prev.copy(cur);
 
         realCount++;
         if (now - secondStart >= 1_000_000_000L) {
+            if (active()) logStats();
+            else if (realLatN.get() > 0) Initializer.LOGGER.info("[FrameGen] off: real=" + realCount + " | " + latencyText());
             genPerSecond = genCount;
             realPerSecond = realCount;
             genCount = 0;
             realCount = 0;
+            skippedBusy = 0;
+            skippedImage = 0;
             secondStart = now;
         }
+    }
+
+    private static String latencyText() {
+        long rn = realLatN.getAndSet(0), rs = realLatNs.getAndSet(0), gn = genLatN.getAndSet(0), gs = genLatNs.getAndSet(0);
+        return String.format("latency input→frame done: real %.1f ms, generated %.1f ms, all shown %.1f ms (late input %s)",
+                rn > 0 ? rs / 1e6 / rn : 0.0, gn > 0 ? gs / 1e6 / gn : 0.0,
+                rn + gn > 0 ? (rs + gs) / 1e6 / (rn + gn) : 0.0, VulkanModConfig.LATE_INPUT.value ? "on" : "off");
+    }
+
+    private static void logStats() {
+        long gN = genGpuN.getAndSet(0), gNs = genGpuNs.getAndSet(0);
+        long oN = offsetN.getAndSet(0), oNs = offsetNs.getAndSet(0);
+        Presenter pr = presenterThread;
+        Initializer.LOGGER.info(String.format(
+                "[FrameGen] real=%d generated=%d skipped(slot/image)=%d/%d | gpu: frame=%.1fms capture=%.2fms generate=%.2fms"
+                        + " | generated shown at %.0f%% of the frame (target 50%%) | images=%d %s",
+                realCount, genCount, skippedBusy, skippedImage,
+                pr != null ? pr.period / 1e6 : 0.0,
+                captureN > 0 ? captureNs / 1e6 / captureN : 0.0,
+                gN > 0 ? gNs / 1e6 / gN : 0.0,
+                oN > 0 && pr != null && pr.period > 0 ? 100.0 * oNs / oN / pr.period : 0.0,
+                Vulkan.getSwapChainImages().size(), direct ? "direct" : "copy") + " | " + latencyText());
+        captureNs = 0;
+        captureN = 0;
     }
 
     /** The swapchain is being recreated: nothing captured so far matches the new one. */
@@ -215,22 +284,24 @@ public final class FrameGen {
      */
     public static void capture(VkCommandBuffer cb, int imageIndex, boolean hud) {
         if (!hud) {
-            copyColorDepth(cb, imageIndex, worldImage, worldInit, depthImage, depthInit);
-            worldInit = depthInit = true;
+            stamp(cb, 0, true);
+            copyColorDepth(cb, imageIndex, worldImage, depthImage);
+            stamp(cb, 0, false);
             capturedWorld = true;
         } else {
             if (!capturedWorld) return;
-            copyColorDepth(cb, imageIndex, hudImage, hudInit, hudDepthImage, hudDepthInit);
-            hudInit = hudDepthInit = true;
+            stamp(cb, 1, true);
+            copyColorDepth(cb, imageIndex, hudImage, hudDepthImage);
+            stamp(cb, 1, false);
             capturedHud = true;
         }
     }
 
-    private static void copyColorDepth(VkCommandBuffer cb, int imageIndex, long colorDst, boolean colorInit,
-                                       long depthDst, boolean depthInitDone) {
+    private static void copyColorDepth(VkCommandBuffer cb, int imageIndex, long colorDst, long depthDst) {
         long color = Vulkan.getSwapChainImages().get(imageIndex);
         long depth = Vulkan.getDepthImage(imageIndex);
         int da = depthAspect();
+        int dstOld = capInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 
         try (MemoryStack stack = stackPush()) {
             VkImageMemoryBarrier.Buffer pre = VkImageMemoryBarrier.callocStack(4, stack);
@@ -238,11 +309,9 @@ public final class FrameGen {
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             barrier(pre.get(1), depth, da, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            barrier(pre.get(2), colorDst, VK_IMAGE_ASPECT_COLOR_BIT,
-                    colorInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            barrier(pre.get(2), colorDst, VK_IMAGE_ASPECT_COLOR_BIT, dstOld,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            barrier(pre.get(3), depthDst, da,
-                    depthInitDone ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            barrier(pre.get(3), depthDst, da, dstOld,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             vkCmdPipelineBarrier(cb,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
@@ -268,50 +337,83 @@ public final class FrameGen {
                             | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0, null, null, post);
         }
+        // Each capture image is written once per frame before anything reads it; after the first frame all
+        // four have been written (A before B), so from then on they are in SHADER_READ_ONLY.
+        if (colorDst == hudImage) capInit = true;
     }
 
     /**
-     * Records the copy of the finished image (hand and HUD included), after the render pass ended.
-     * Without a point B (the HUD hidden with F1) the end of the frame stands in for it: nothing was
-     * drawn after the hand, and the hand's depth is still in the depth buffer.
+     * After the render pass ended: classifies every pixel of the finished image for the generated frame
+     * and computes the tile minimum depths, reading the swapchain image where it is (no copy). Without a
+     * point B (the HUD hidden with F1) the end of the frame stands in for it.
      */
     public static void captureFinal(VkCommandBuffer cb, int imageIndex) {
         if (!capturedWorld || !active()) return;
+        int f = Drawer.getCurrentFrame();
+        if (f >= MAX_FRAMES) return;
+        stamp(cb, 2, true);
         if (!capturedHud) {
-            // copyColorDepth leaves the attachments in attachment layouts; after the pass the colour
-            // image is in PRESENT_SRC, which is what it expects, and the depth is in attachment layout.
-            copyColorDepth(cb, imageIndex, hudImage, hudInit, hudDepthImage, hudDepthInit);
-            hudInit = hudDepthInit = true;
+            copyColorDepth(cb, imageIndex, hudImage, hudDepthImage);
             capturedHud = true;
             restorePresentLayout(cb, imageIndex);
         }
         long color = Vulkan.getSwapChainImages().get(imageIndex);
+        long colorView = Vulkan.getSwapChainImageViews().get(imageIndex);
         try (MemoryStack stack = stackPush()) {
-            VkImageMemoryBarrier.Buffer pre = VkImageMemoryBarrier.callocStack(2, stack);
+            VkImageMemoryBarrier.Buffer pre = VkImageMemoryBarrier.callocStack(4, stack);
             barrier(pre.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            barrier(pre.get(1), finalImage, VK_IMAGE_ASPECT_COLOR_BIT,
-                    finalInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            int old = minInit ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            long[] outs = { overlayImage, tileImage, minImage };
+            for (int i = 0; i < 3; i++) {
+                barrier(pre.get(1 + i), outs[i], VK_IMAGE_ASPECT_COLOR_BIT, old, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            }
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, pre);
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, null, null, pre);
+            minInit = true;
 
-            copy(stack, cb, color, finalImage, VK_IMAGE_ASPECT_COLOR_BIT);
+            writeResolveDescriptors(stack, f, colorView);
+            ByteBuffer pc = stack.calloc(16);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipeline.getPipeline());
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipeline.getPipelineLayout(),
+                    0, stack.longs(resolveSets[f]), null);
+            pc.putInt(0, width).putInt(4, height).putInt(8, isBgra() ? 1 : 0);
+            vkCmdPushConstants(cb, resolvePipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+            vkCmdDispatch(cb, tilesX, tilesY, 1);
+            computeWriteToRead(stack, cb);
 
-            VkImageMemoryBarrier.Buffer post = VkImageMemoryBarrier.callocStack(2, stack);
-            barrier(post.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0);
-            barrier(post.get(1), finalImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, reducePipeline.getPipeline());
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, reducePipeline.getPipelineLayout(),
+                    0, stack.longs(reduceSets[f]), null);
+            pc.putInt(0, tilesX).putInt(4, tilesY).putInt(8, 1);
+            vkCmdPushConstants(cb, reducePipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+            vkCmdDispatch(cb, 1, 1, 1);
+
+            VkImageMemoryBarrier.Buffer post = VkImageMemoryBarrier.callocStack(1, stack);
+            barrier(post.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_SHADER_READ_BIT, 0);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                     0, null, null, post);
         }
+        stamp(cb, 2, false);
         capturedFinal = true;
-        finalInit = true;
     }
 
-    /** After copyColorDepth outside a pass: the colour image back to PRESENT_SRC for the final copy. */
+    private static boolean isBgra() {
+        int f = Vulkan.getSwapChainImageFormat();
+        return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+    }
+
+    private static void computeWriteToRead(MemoryStack stack, VkCommandBuffer cb) {
+        VkMemoryBarrier.Buffer wr = VkMemoryBarrier.callocStack(1, stack);
+        wr.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+        wr.srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT);
+        wr.dstAccessMask(VK_ACCESS_SHADER_READ_BIT);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, wr, null, null);
+    }
+
+    /** After copyColorDepth outside a pass: the colour image back to PRESENT_SRC. */
     private static void restorePresentLayout(VkCommandBuffer cb, int imageIndex) {
         long color = Vulkan.getSwapChainImages().get(imageIndex);
         try (MemoryStack stack = stackPush()) {
@@ -326,31 +428,38 @@ public final class FrameGen {
     // ------------------------------------------------------------------ the generated frame
 
     private static void generate() {
-        if (!ensureResources()) return;
+        if (!ready || failed) return;
         VkDevice device = Vulkan.getDevice();
         int s = slot;
 
-        // The slot's previous frame still executing means the GPU is behind: skip, never wait.
-        if (vkGetFenceStatus(device, fences[s]) != VK_SUCCESS) {
-            skipped++;
+        // The slot's previous frame not shown yet means the GPU or the display is behind: skip, never wait.
+        if (slotBusy.get(s) != 0 || vkGetFenceStatus(device, fences[s]) != VK_SUCCESS) {
+            skippedBusy++;
             return;
         }
 
         try (MemoryStack stack = stackPush()) {
             IntBuffer pIndex = stack.mallocInt(1);
-            int res = vkAcquireNextImageKHR(device, Vulkan.getSwapChain(), 0L, acquireSem[s], VK_NULL_HANDLE, pIndex);
+            int res;
+            QUEUE_LOCK.lock();
+            try {
+                res = vkAcquireNextImageKHR(device, Vulkan.getSwapChain(), 0L, acquireSem[s], VK_NULL_HANDLE, pIndex);
+            } finally {
+                QUEUE_LOCK.unlock();
+            }
             if (res == VK_ERROR_OUT_OF_DATE_KHR) {
                 Drawer.shouldRecreate = true;
                 return;
             }
             if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
-                skipped++;               // no free image right now (NOT_READY / TIMEOUT)
+                skippedImage++;          // no free image right now (NOT_READY / TIMEOUT)
                 return;
             }
             int image = pIndex.get(0);
             long swapImage = Vulkan.getSwapChainImages().get(image);
+            long swapView = Vulkan.getSwapChainImageViews().get(image);
 
-            writeDescriptors(stack, sets[s]);
+            writeDescriptors(stack, sets[s], direct ? swapView : outView);
 
             VkCommandBuffer cmd = cmds[s];
             vkResetCommandBuffer(cmd, 0);
@@ -359,96 +468,122 @@ public final class FrameGen {
             begin.flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             vkBeginCommandBuffer(cmd, begin);
 
-            // The captures were written by an earlier submission on this queue.
+            if (queryPool != 0) {
+                vkCmdResetQueryPool(cmd, queryPool, 2 * s, 2);
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 2 * s);
+            }
+
+            // The captures were written by an earlier submission on this queue. The target goes to GENERAL
+            // from the stage the acquire semaphore is waited at.
             VkMemoryBarrier.Buffer mem = VkMemoryBarrier.callocStack(1, stack);
             mem.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-            mem.srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
+            mem.srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
             mem.dstAccessMask(VK_ACCESS_SHADER_READ_BIT);
             VkImageMemoryBarrier.Buffer toGeneral = VkImageMemoryBarrier.callocStack(1, stack);
-            barrier(toGeneral.get(0), outImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, mem, null, toGeneral);
+            barrier(toGeneral.get(0), direct ? swapImage : outImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_GENERAL, direct ? 0 : VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, mem, null, toGeneral);
 
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipeline());
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipelineLayout(),
                     0, stack.longs(sets[s]), null);
-            ByteBuffer pc = stack.malloc(128);
-            Matrix4d fwd = forwardMatrix();
-            new Matrix4f(fwd).get(0, pc);
-            putInfinityInverse(fwd, pc);
-            pc.putInt(64, width).putInt(68, height);
-            pc.putInt(72, VulkanModConfig.FRAME_GEN_TINT.value ? 1 : 0).putInt(76, ITERATIONS);
+            ByteBuffer pc = stack.calloc(112);
+            if (!putLineConstants(forwardMatrix(), pc)) {
+                // Degenerate camera: show the last real frame unchanged.
+                pc.putFloat(0, 1f).putFloat(20, 1f).putFloat(40, 1f).putFloat(92, 1f);
+            }
+            pc.putInt(96, width).putInt(100, height);
+            pc.putInt(104, shaderFlags()).putInt(108, ITERATIONS);
             vkCmdPushConstants(cmd, pipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
             vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
 
-            VkImageMemoryBarrier.Buffer toCopy = VkImageMemoryBarrier.callocStack(1, stack);
-            barrier(toCopy.get(0), outImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, null, null, toCopy);
-            // Its own barrier, from the TRANSFER stage the acquire semaphore is waited at: the layout
-            // transition must not run before the presentation engine has released the image.
-            VkImageMemoryBarrier.Buffer swapToDst = VkImageMemoryBarrier.callocStack(1, stack);
-            barrier(swapToDst.get(0), swapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, null, null, swapToDst);
+            if (direct) {
+                VkImageMemoryBarrier.Buffer toPresent = VkImageMemoryBarrier.callocStack(1, stack);
+                barrier(toPresent.get(0), swapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_SHADER_WRITE_BIT, 0);
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        0, null, null, toPresent);
+            } else {
+                VkImageMemoryBarrier.Buffer toCopy = VkImageMemoryBarrier.callocStack(1, stack);
+                barrier(toCopy.get(0), outImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, null, null, toCopy);
+                VkImageMemoryBarrier.Buffer swapToDst = VkImageMemoryBarrier.callocStack(1, stack);
+                barrier(swapToDst.get(0), swapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, null, null, swapToDst);
+                copy(stack, cmd, outImage, swapImage, VK_IMAGE_ASPECT_COLOR_BIT);
+                VkImageMemoryBarrier.Buffer toPresent = VkImageMemoryBarrier.callocStack(1, stack);
+                barrier(toPresent.get(0), swapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        0, null, null, toPresent);
+            }
 
-            copy(stack, cmd, outImage, swapImage, VK_IMAGE_ASPECT_COLOR_BIT);
-
-            VkImageMemoryBarrier.Buffer toPresent = VkImageMemoryBarrier.callocStack(1, stack);
-            barrier(toPresent.get(0), swapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                    0, null, null, toPresent);
-
+            if (queryPool != 0) {
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 2 * s + 1);
+            }
             vkEndCommandBuffer(cmd);
 
             VkSubmitInfo submit = VkSubmitInfo.callocStack(stack);
             submit.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             submit.waitSemaphoreCount(1);
             submit.pWaitSemaphores(stack.longs(acquireSem[s]));
-            submit.pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
+            submit.pWaitDstStageMask(stack.ints(direct ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT));
             submit.pCommandBuffers(stack.pointers(cmd));
             submit.pSignalSemaphores(stack.longs(doneSem[s]));
             vkResetFences(device, stack.longs(fences[s]));
-            if (vkQueueSubmit(Vulkan.getGraphicsQueue(), submit, fences[s]) != VK_SUCCESS) {
+            int submitRes;
+            QUEUE_LOCK.lock();
+            try {
+                submitRes = vkQueueSubmit(Vulkan.getGraphicsQueue(), submit, fences[s]);
+            } finally {
+                QUEUE_LOCK.unlock();
+            }
+            if (submitRes != VK_SUCCESS) {
                 throw new RuntimeException("Failed to submit the generated frame");
             }
 
-            VkPresentInfoKHR present = VkPresentInfoKHR.callocStack(stack);
-            present.sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-            present.pWaitSemaphores(stack.longs(doneSem[s]));
-            present.swapchainCount(1);
-            present.pSwapchains(stack.longs(Vulkan.getSwapChain()));
-            present.pImageIndices(stack.ints(image));
-            int pres = vkQueuePresentKHR(Vulkan.getPresentQueue(), present);
-            if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) Drawer.shouldRecreate = true;
+            slotBusy.set(s, 1);
+            long pose = prev.inputTime != 0 && cur.inputTime != 0 ? (prev.inputTime + cur.inputTime) / 2 : 0L;
+            enqueue(new Presentation(true, s, -1, image, Vulkan.getSwapChain(), doneSem[s], 0L, true, pose));
         }
         slot = (s + 1) % SLOTS;
         genCount++;
     }
 
+    private static int shaderFlags() {
+        int flags = VulkanModConfig.FRAME_GEN_TINT.value ? F_TINT : 0;
+        // The captures are bitwise copies of the swapchain read as RGBA: stored bitwise again they are right;
+        // stored through a view of a BGRA swapchain they must be swapped back.
+        if (direct && isBgra()) flags |= F_SWAP_RB;
+        return flags;
+    }
+
     /**
-     * Writes, as three vec4 rows at byte 80, the inverse of the map at infinite depth (depth 1): a
-     * homography, so the exact backward warp of everything far away (and of any pure rotation). The
-     * shader starts its search there; only parallax is left for the iterations.
+     * The constants of the 1D search (see the shader): rows of A^-1, c = A^-1·b, and the z and w rows of the
+     * forward map M. A holds M's rows x, y, w over the columns n_x, n_y, 1; b is M's depth column.
      */
-    private static void putInfinityInverse(Matrix4d f, ByteBuffer pc) {
-        Matrix3d h = new Matrix3d(
+    private static boolean putLineConstants(Matrix4d f, ByteBuffer pc) {
+        // JOML: f.mCR is column C, row R.
+        Matrix3d a = new Matrix3d(
                 f.m00(), f.m01(), f.m03(),
                 f.m10(), f.m11(), f.m13(),
-                f.m20() + f.m30(), f.m21() + f.m31(), f.m23() + f.m33());
-        if (Math.abs(h.determinant()) < 1.0e-12) {
-            h.identity();
-        } else {
-            h.invert();
-        }
+                f.m30(), f.m31(), f.m33());
+        if (Math.abs(a.determinant()) < 1.0e-12) return false;
+        a.invert();
+        Vector3d c = a.transform(new Vector3d(f.m20(), f.m21(), f.m23()));
         for (int r = 0; r < 3; r++) {
-            pc.putFloat(80 + 16 * r, (float) h.get(0, r)).putFloat(84 + 16 * r, (float) h.get(1, r))
-                    .putFloat(88 + 16 * r, (float) h.get(2, r)).putFloat(92 + 16 * r, 0f);
+            pc.putFloat(16 * r, (float) a.get(0, r)).putFloat(16 * r + 4, (float) a.get(1, r))
+                    .putFloat(16 * r + 8, (float) a.get(2, r)).putFloat(16 * r + 12, 0f);
         }
+        pc.putFloat(48, (float) c.x).putFloat(52, (float) c.y).putFloat(56, (float) c.z).putFloat(60, 0f);
+        pc.putFloat(64, (float) f.m02()).putFloat(68, (float) f.m12()).putFloat(72, (float) f.m22()).putFloat(76, (float) f.m32());
+        pc.putFloat(80, (float) f.m03()).putFloat(84, (float) f.m13()).putFloat(88, (float) f.m23()).putFloat(92, (float) f.m33());
+        return true;
     }
 
     /**
@@ -483,21 +618,291 @@ public final class FrameGen {
                 .mul(remapInv);
     }
 
+    // ------------------------------------------------------------------ presenter thread
+
+    /**
+     * A present in display order: a real frame (with the marker fence that tells when it finished) or a
+     * generated one. present = false: a real frame presented by the renderer itself (frame generation
+     * off); the entry only times it. frameSlot: the real frame's frame-in-flight index (its semaphore).
+     */
+    private static final class Presentation {
+        final boolean generated, present;
+        final int slot, frameSlot, image;
+        final long swapchain, semaphore, marker, poseTime;
+
+        Presentation(boolean generated, int slot, int frameSlot, int image, long swapchain, long semaphore, long marker,
+                     boolean present, long poseTime) {
+            this.generated = generated; this.slot = slot; this.frameSlot = frameSlot; this.image = image;
+            this.swapchain = swapchain; this.semaphore = semaphore; this.marker = marker; this.present = present;
+            this.poseTime = poseTime;
+        }
+    }
+
+    private static volatile Presenter presenterThread;
+    private static final AtomicInteger queued = new AtomicInteger(), queuedPresents = new AtomicInteger();
+    private static final ArrayBlockingQueue<Long> freeMarkers = new ArrayBlockingQueue<>(MARKERS);
+    /** Per frame-in-flight index: a present waiting on its render-finished semaphore was not issued yet. */
+    private static final AtomicIntegerArray presentPending = new AtomicIntegerArray(MAX_FRAMES);
+    private static boolean markersCreated;
+
+    private static void enqueue(Presentation p) {
+        queued.incrementAndGet();
+        if (p.present) queuedPresents.incrementAndGet();
+        presenter().queue.add(p);
+    }
+
+    /**
+     * Hands a real frame's present to the presenter thread, so that presents reach the queue in display
+     * order. Called right after the frame was submitted. Returns false when the caller should present.
+     */
+    public static boolean deferRealPresent(int image, long swapchain, long semaphore, int frameSlot) {
+        boolean fg = active() && pipeline != null;
+        if (!fg) drainPresenter();
+        ensureMarkers();
+        Long marker = freeMarkers.poll();
+        if (marker != null) {
+            // Signals when everything submitted so far, the real frame included, has finished.
+            QUEUE_LOCK.lock();
+            try {
+                if (nvkQueueSubmit(Vulkan.getGraphicsQueue(), 0, NULL, marker) != VK_SUCCESS) {
+                    freeMarkers.add(marker);
+                    marker = null;
+                }
+            } finally {
+                QUEUE_LOCK.unlock();
+            }
+        }
+        if (!fg && marker == null) return false;
+        if (fg && frameSlot < MAX_FRAMES) presentPending.set(frameSlot, 1);
+        enqueue(new Presentation(false, -1, frameSlot, image, swapchain, semaphore, marker != null ? marker : 0L, fg, frameInputTime));
+        return fg;
+    }
+
+    /**
+     * Before a frame signals its render-finished semaphore again: the present that waits on the previous
+     * signal must have been issued (a binary semaphore cannot be signalled twice).
+     */
+    public static void awaitSemaphoreFree(int frameSlot) {
+        if (frameSlot >= MAX_FRAMES) return;
+        long end = System.nanoTime() + 2_000_000_000L;
+        while (presentPending.get(frameSlot) != 0 && System.nanoTime() < end) LockSupport.parkNanos(50_000L);
+    }
+
+    /** Waits until every queued present has been issued (before the swapchain is recreated). */
+    public static void drainPresenter() {
+        if (presenterThread == null) return;
+        long end = System.nanoTime() + 2_000_000_000L;
+        while (queuedPresents.get() > 0 && System.nanoTime() < end) LockSupport.parkNanos(100_000L);
+    }
+
+    private static void ensureMarkers() {
+        if (markersCreated) return;
+        markersCreated = true;
+        try (MemoryStack stack = stackPush()) {
+            VkFenceCreateInfo info = VkFenceCreateInfo.callocStack(stack);
+            info.sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+            LongBuffer p = stack.mallocLong(1);
+            for (int i = 0; i < MARKERS; i++) {
+                if (vkCreateFence(Vulkan.getDevice(), info, null, p) == VK_SUCCESS) freeMarkers.add(p.get(0));
+            }
+        }
+    }
+
+    private static Presenter presenter() {
+        if (presenterThread == null) {
+            presenterThread = new Presenter();
+            presenterThread.start();
+        }
+        return presenterThread;
+    }
+
+    private static final class Presenter extends Thread {
+        final LinkedBlockingQueue<Presentation> queue = new LinkedBlockingQueue<>();
+        /** Median interval between real frames finishing on the GPU. */
+        volatile long period = 16_666_666L;
+        private long lastRealDone;
+        private final long[] intervals = new long[9];
+        private int intervalCount;
+
+        Presenter() {
+            super("FrameGen presenter");
+            setDaemon(true);
+        }
+
+        @Override
+        public void run() {
+            VkDevice device = Vulkan.getDevice();
+            while (true) {
+                Presentation p;
+                try {
+                    p = queue.take();
+                } catch (InterruptedException e) {
+                    return;
+                }
+                try {
+                    if (p.generated) presentGenerated(device, p);
+                    else presentReal(device, p);
+                } catch (Throwable t) {
+                    failed = true;
+                    Initializer.LOGGER.error("[FrameGen] presenter failed", t);
+                } finally {
+                    if (p.generated) slotBusy.set(p.slot, 0);
+                    if (!p.generated && p.present && p.frameSlot >= 0 && p.frameSlot < MAX_FRAMES) presentPending.set(p.frameSlot, 0);
+                    if (p.present) queuedPresents.decrementAndGet();
+                    queued.decrementAndGet();
+                }
+            }
+        }
+
+        private void presentReal(VkDevice device, Presentation p) {
+            if (p.present) {
+                present(p);
+                if (p.frameSlot >= 0 && p.frameSlot < MAX_FRAMES) presentPending.set(p.frameSlot, 0);
+            }
+            if (p.marker == 0) return;
+            waitFence(device, p.marker);
+            long done = System.nanoTime();
+            if (p.poseTime != 0 && done > p.poseTime) {
+                realLatNs.addAndGet(done - p.poseTime);
+                realLatN.incrementAndGet();
+            }
+            if (lastRealDone != 0) {
+                intervals[intervalCount++ % intervals.length] = Math.max(2_000_000L, Math.min(100_000_000L, done - lastRealDone));
+                int n = Math.min(intervalCount, intervals.length);
+                long[] sorted = Arrays.copyOf(intervals, n);
+                Arrays.sort(sorted);
+                period = sorted[n / 2];
+            }
+            lastRealDone = done;
+            vkResetFences(device, p.marker);
+            freeMarkers.add(p.marker);
+        }
+
+        private void presentGenerated(VkDevice device, Presentation p) {
+            waitFence(device, fences[p.slot]);
+            readGenTiming(p.slot);
+            // Half way between the real frame it follows and the next one.
+            long period = this.period;
+            long now = System.nanoTime();
+            if (lastRealDone != 0 && now - lastRealDone < period) {
+                long due = lastRealDone + period / 2;
+                long wait;
+                while ((wait = due - System.nanoTime()) > 0) LockSupport.parkNanos(wait);
+                now = System.nanoTime();
+            }
+            if (lastRealDone != 0) {
+                offsetNs.addAndGet(now - lastRealDone);
+                offsetN.incrementAndGet();
+            }
+            if (p.poseTime != 0 && now > p.poseTime) {
+                genLatNs.addAndGet(now - p.poseTime);
+                genLatN.incrementAndGet();
+            }
+            present(p);
+        }
+
+        private static void waitFence(VkDevice device, long fence) {
+            long start = System.nanoTime();
+            while (vkWaitForFences(device, fence, true, 100_000_000L) == VK_TIMEOUT) {
+                if (System.nanoTime() - start > 5_000_000_000L) {
+                    Initializer.LOGGER.warn("[FrameGen] a fence did not signal in 5 s");
+                    return;
+                }
+            }
+        }
+
+        /** Always issued, even for a swapchain about to be replaced: its semaphore wait must happen. */
+        private static void present(Presentation p) {
+            QUEUE_LOCK.lock();
+            try (MemoryStack stack = stackPush()) {
+                VkPresentInfoKHR present = VkPresentInfoKHR.callocStack(stack);
+                present.sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+                present.pWaitSemaphores(stack.longs(p.semaphore));
+                present.swapchainCount(1);
+                present.pSwapchains(stack.longs(p.swapchain));
+                present.pImageIndices(stack.ints(p.image));
+                int res = vkQueuePresentKHR(Vulkan.getPresentQueue(), present);
+                if (res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR) Drawer.shouldRecreate = true;
+            } finally {
+                QUEUE_LOCK.unlock();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ GPU timings
+
+    private static void stamp(VkCommandBuffer cb, int spot, boolean begin) {
+        int f = Drawer.getCurrentFrame();
+        if (queryPool == 0 || f >= MAX_FRAMES) return;
+        int q = 2 * SLOTS + (f * 3 + spot) * 2;
+        if (begin) {
+            vkCmdResetQueryPool(cb, queryPool, q, 2);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, q);
+        } else {
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, q + 1);
+            stamped[f][spot] = true;
+        }
+    }
+
+    private static void readCaptureTimings() {
+        int f = Drawer.getCurrentFrame();
+        if (queryPool == 0 || f >= MAX_FRAMES) return;
+        long total = 0;
+        boolean any = false;
+        for (int spot = 0; spot < 3; spot++) {
+            if (!stamped[f][spot]) continue;
+            stamped[f][spot] = false;
+            long d = queryDelta(2 * SLOTS + (f * 3 + spot) * 2);
+            if (d >= 0) { total += d; any = true; }
+        }
+        if (any) {
+            captureNs += total;
+            captureN++;
+        }
+    }
+
+    private static void readGenTiming(int s) {
+        if (queryPool == 0) return;
+        long d = queryDelta(2 * s);
+        if (d >= 0) {
+            genGpuNs.addAndGet(d);
+            genGpuN.incrementAndGet();
+        }
+    }
+
+    private static long queryDelta(int q) {
+        try (MemoryStack stack = stackPush()) {
+            LongBuffer r = stack.mallocLong(4);
+            int res = vkGetQueryPoolResults(Vulkan.getDevice(), queryPool, q, 2, r, 16,
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            if ((res != VK_SUCCESS && res != VK_NOT_READY) || r.get(1) == 0 || r.get(3) == 0) return -1;
+            return (long) ((r.get(2) - r.get(0)) * tsPeriodNs);
+        }
+    }
+
     // ------------------------------------------------------------------ resources
 
     private static boolean ensureResources() {
         if (failed) return false;
         VkExtent2D ext = Vulkan.getSwapchainExtent();
-        if (ready && ext.width() == width && ext.height() == height) return true;
+        boolean wantDirect = Vulkan.isSwapchainStorage() && Vulkan.supportsStorageWithoutFormat();
+        if (ready && ext.width() == width && ext.height() == height && wantDirect == direct) return true;
         try {
             if (ready) destroyImages();
             width = ext.width();
             height = ext.height();
             createImages();
+            if (pipeline != null && wantDirect != direct) {
+                waitIdle();
+                pipeline.cleanUp();
+                pipeline = null;
+            }
+            direct = wantDirect;
             if (pipeline == null) createPipelineAndSync();
             ready = true;
             prevValid = false;
-            Initializer.LOGGER.info("[FrameGen] ready at {}x{}", width, height);
+            Initializer.LOGGER.info("[FrameGen] ready at {}x{}, {} swapchain images, {}", width, height,
+                    Vulkan.getSwapChainImages().size(), direct ? "writing into the swapchain directly" : "through an intermediate image");
             return true;
         } catch (RuntimeException e) {
             failed = true;
@@ -506,80 +911,98 @@ public final class FrameGen {
         }
     }
 
-    private static void createImages() {
+    private static long[] newImage(int w, int h, int format, int usage, int aspect) {
         try (MemoryStack stack = stackPush()) {
             LongBuffer pImage = stack.callocLong(1);
             PointerBuffer pMem = stack.callocPointer(1);
-
-            // RGBA8 for every colour copy: the swapchain is a 32-bit format, the copies are bitwise
-            // and the shader never interprets the channel order, so BGRA and sRGB pass through.
-            MemoryManager.createImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            MemoryManager.createImage(w, h, 1, format, VK_IMAGE_TILING_OPTIMAL, usage,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, pImage, pMem);
-            worldImage = pImage.get(0); worldMem = pMem.get(0);
-            worldView = Vulkan.createImageView(worldImage, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-
-            MemoryManager.createImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, pImage, pMem);
-            finalImage = pImage.get(0); finalMem = pMem.get(0);
-            finalView = Vulkan.createImageView(finalImage, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-
-            MemoryManager.createImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, pImage, pMem);
-            hudImage = pImage.get(0); hudMem = pMem.get(0);
-            hudView = Vulkan.createImageView(hudImage, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-
-            int df = Vulkan.getDepthFormat();
-            MemoryManager.createImage(width, height, 1, df, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, pImage, pMem);
-            depthImage = pImage.get(0); depthMem = pMem.get(0);
-            depthView = Vulkan.createImageView(depthImage, df, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
-
-            MemoryManager.createImage(width, height, 1, df, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, pImage, pMem);
-            hudDepthImage = pImage.get(0); hudDepthMem = pMem.get(0);
-            hudDepthView = Vulkan.createImageView(hudDepthImage, df, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
-
-            MemoryManager.createImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, pImage, pMem);
-            outImage = pImage.get(0); outMem = pMem.get(0);
-            outView = Vulkan.createImageView(outImage, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+            long image = pImage.get(0);
+            return new long[] { image, pMem.get(0), Vulkan.createImageView(image, format, aspect, 1) };
         }
-        worldInit = depthInit = hudInit = hudDepthInit = finalInit = false;
+    }
+
+    private static void createImages() {
+        // RGBA8 for every colour copy: the swapchain is a 32-bit format and the copies are bitwise.
+        int sampled = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        int df = Vulkan.getDepthFormat();
+        long[] r;
+        r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, sampled, VK_IMAGE_ASPECT_COLOR_BIT);
+        worldImage = r[0]; worldMem = r[1]; worldView = r[2];
+        r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, sampled, VK_IMAGE_ASPECT_COLOR_BIT);
+        hudImage = r[0]; hudMem = r[1]; hudView = r[2];
+        r = newImage(width, height, df, sampled, VK_IMAGE_ASPECT_DEPTH_BIT);
+        depthImage = r[0]; depthMem = r[1]; depthView = r[2];
+        r = newImage(width, height, df, sampled, VK_IMAGE_ASPECT_DEPTH_BIT);
+        hudDepthImage = r[0]; hudDepthMem = r[1]; hudDepthView = r[2];
+        r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        overlayImage = r[0]; overlayMem = r[1]; overlayView = r[2];
+        r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        outImage = r[0]; outMem = r[1]; outView = r[2];
+        tilesX = (width + 15) / 16;
+        tilesY = (height + 15) / 16;
+        r = newImage(tilesX, tilesY, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        tileImage = r[0]; tileMem = r[1]; tileView = r[2];
+        r = newImage(1, 1, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        minImage = r[0]; minMem = r[1]; minView = r[2];
+        capInit = false;
+        minInit = false;
+    }
+
+    private static void waitIdle() {
+        QUEUE_LOCK.lock();
+        try {
+            vkDeviceWaitIdle(Vulkan.getDevice());
+        } finally {
+            QUEUE_LOCK.unlock();
+        }
     }
 
     private static void destroyImages() {
         VkDevice device = Vulkan.getDevice();
-        vkDeviceWaitIdle(device);
-        for (long v : new long[] { worldView, depthView, hudView, hudDepthView, finalView, outView }) {
+        waitIdle();
+        for (long v : new long[] { worldView, depthView, hudView, hudDepthView, overlayView, outView, tileView, minView }) {
             vkDestroyImageView(device, v, null);
         }
-        MemoryManager.freeImage(worldImage, worldMem);
-        MemoryManager.freeImage(depthImage, depthMem);
-        MemoryManager.freeImage(hudImage, hudMem);
-        MemoryManager.freeImage(hudDepthImage, hudDepthMem);
-        MemoryManager.freeImage(finalImage, finalMem);
-        MemoryManager.freeImage(outImage, outMem);
+        long[][] im = { { worldImage, worldMem }, { depthImage, depthMem }, { hudImage, hudMem }, { hudDepthImage, hudDepthMem },
+                { overlayImage, overlayMem }, { outImage, outMem }, { tileImage, tileMem }, { minImage, minMem } };
+        for (long[] x : im) MemoryManager.freeImage(x[0], x[1]);
         ready = false;
     }
 
     private static void createPipelineAndSync() {
         VkDevice device = Vulkan.getDevice();
-        pipeline = new ComputePipeline("core/framegen.comp",
+        pipeline = new ComputePipeline("core/framegen.comp", direct ? "#define DIRECT_OUT\n" : "",
                 new ComputePipeline.DescriptorBinding[] {
                         new ComputePipeline.DescriptorBinding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                        new ComputePipeline.DescriptorBinding(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                        new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                }, 128, SLOTS);
+                        new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                        new ComputePipeline.DescriptorBinding(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                        new ComputePipeline.DescriptorBinding(7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                }, 112, SLOTS);
         for (int i = 0; i < SLOTS; i++) sets[i] = pipeline.allocateDescriptorSet();
+
+        if (syncCreated) return;
+        syncCreated = true;
+
+        reducePipeline = new ComputePipeline("core/framegen_reduce.comp",
+                new ComputePipeline.DescriptorBinding[] {
+                        new ComputePipeline.DescriptorBinding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                        new ComputePipeline.DescriptorBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                }, 16, MAX_FRAMES);
+        for (int i = 0; i < MAX_FRAMES; i++) reduceSets[i] = reducePipeline.allocateDescriptorSet();
+        resolvePipeline = new ComputePipeline("core/framegen_resolve.comp",
+                new ComputePipeline.DescriptorBinding[] {
+                        new ComputePipeline.DescriptorBinding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                        new ComputePipeline.DescriptorBinding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                        new ComputePipeline.DescriptorBinding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                        new ComputePipeline.DescriptorBinding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                        new ComputePipeline.DescriptorBinding(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                        new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                }, 16, MAX_FRAMES);
+        for (int i = 0; i < MAX_FRAMES; i++) resolveSets[i] = resolvePipeline.allocateDescriptorSet();
 
         linearSampler = sampler(VK_FILTER_LINEAR);
         nearestSampler = sampler(VK_FILTER_NEAREST);
@@ -607,6 +1030,20 @@ public final class FrameGen {
                 vkCreateSemaphore(device, semInfo, null, p); doneSem[i] = p.get(0);
                 vkCreateFence(device, fenceInfo, null, p); fences[i] = p.get(0);
             }
+
+            VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.mallocStack(stack);
+            vkGetPhysicalDeviceProperties(device.getPhysicalDevice(), props);
+            VkPhysicalDeviceLimits limits = props.limits();
+            if (limits.timestampComputeAndGraphics() && limits.timestampPeriod() > 0) {
+                VkQueryPoolCreateInfo q = VkQueryPoolCreateInfo.callocStack(stack);
+                q.sType(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+                q.queryType(VK_QUERY_TYPE_TIMESTAMP);
+                q.queryCount(2 * SLOTS + MAX_FRAMES * 3 * 2);
+                if (vkCreateQueryPool(device, q, null, p) == VK_SUCCESS) {
+                    queryPool = p.get(0);
+                    tsPeriodNs = limits.timestampPeriod();
+                }
+            }
         }
     }
 
@@ -629,20 +1066,51 @@ public final class FrameGen {
         }
     }
 
-    private static void writeDescriptors(MemoryStack stack, long set) {
-        long[] views = { worldView, depthView, hudView, hudDepthView, finalView };
-        long[] samplers = { linearSampler, nearestSampler, linearSampler, nearestSampler, nearestSampler };
-        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(6, stack);
-        for (int i = 0; i < 5; i++) {
+    private static void writeDescriptors(MemoryStack stack, long set, long target) {
+        long[] views = { worldView, depthView, hudView, overlayView, tileView, minView };
+        int[] bindings = { 0, 1, 2, 3, 6, 7 };
+        int[] layouts = { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL };
+        long[] samplers = { linearSampler, nearestSampler, linearSampler, nearestSampler, nearestSampler, nearestSampler };
+        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(7, stack);
+        for (int i = 0; i < 6; i++) {
             VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
-            info.imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).imageView(views[i]).sampler(samplers[i]);
-            w.get(i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(set).dstBinding(i)
+            info.imageLayout(layouts[i]).imageView(views[i]).sampler(samplers[i]);
+            w.get(i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(set).dstBinding(bindings[i])
                     .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1).pImageInfo(info);
         }
         VkDescriptorImageInfo.Buffer out = VkDescriptorImageInfo.callocStack(1, stack);
-        out.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(outView);
-        w.get(5).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(set).dstBinding(5)
+        out.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(target);
+        w.get(6).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(set).dstBinding(5)
                 .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(out);
+        vkUpdateDescriptorSets(Vulkan.getDevice(), w, null);
+    }
+
+    /** Per frame index: the finished image changes every frame. Also the tile minima -> frame minimum set. */
+    private static void writeResolveDescriptors(MemoryStack stack, int f, long finView) {
+        long[] views = { finView, hudView, hudDepthView, depthView };
+        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(8, stack);
+        for (int i = 0; i < 4; i++) {
+            VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
+            info.imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).imageView(views[i]).sampler(nearestSampler);
+            w.get(i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(resolveSets[f]).dstBinding(i)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1).pImageInfo(info);
+        }
+        long[] outViews = { overlayView, tileView };
+        for (int i = 0; i < 2; i++) {
+            VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
+            info.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(outViews[i]);
+            w.get(4 + i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(resolveSets[f]).dstBinding(4 + i)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(info);
+        }
+        VkDescriptorImageInfo.Buffer in = VkDescriptorImageInfo.callocStack(1, stack);
+        in.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(tileView).sampler(nearestSampler);
+        w.get(6).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(reduceSets[f]).dstBinding(0)
+                .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1).pImageInfo(in);
+        VkDescriptorImageInfo.Buffer mo = VkDescriptorImageInfo.callocStack(1, stack);
+        mo.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(minView);
+        w.get(7).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(reduceSets[f]).dstBinding(1)
+                .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(mo);
         vkUpdateDescriptorSets(Vulkan.getDevice(), w, null);
     }
 

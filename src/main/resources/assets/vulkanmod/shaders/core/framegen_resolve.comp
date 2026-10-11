@@ -1,0 +1,78 @@
+#version 450
+
+// End of a real frame, for the generated frame that follows it: one pass over the finished image.
+//
+// Writes the overlay image, one texel per pixel, so that the generated frame reads 1 texel instead of the
+// final image, the image before the GUI and two depths:
+//   alpha 0    world: reprojected
+//   alpha 64   world under the inverted crosshair: reprojected, then inverted
+//   alpha 128  world under a multiplicative overlay (vignette, translucent panels): rgb = the factor
+//   alpha 192  the hand: copied (rgb = its colour)
+//   alpha 255  opaque GUI: copied (rgb = its colour)
+// and the minimum depth of each 16x16 tile of the world depth (occluder certificate).
+//
+// Colours are written in the domain the generated frame works in: plain RGB with a shader pack (flag 2
+// clear means the captures are bitwise copies of a BGRA swapchain, read swizzled: flag 1).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D finalColor;   // the swapchain image, through a view of its own format
+layout(binding = 1) uniform sampler2D hudColor;     // B: the image right before the GUI
+layout(binding = 2) uniform sampler2D handDepth;    // the depth after the hand (cleared before it)
+layout(binding = 3) uniform sampler2D worldDepth;   // A: the depth before the hand
+layout(binding = 4, rgba8) uniform writeonly image2D overlay;
+layout(binding = 5, r32f) uniform writeonly image2D tileMin;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 size;
+    int flags;          // 1 = hudColor holds a bitwise copy of a BGRA swapchain (and so must the output)
+} pc;
+
+const float HAND = 0.99999;
+
+shared float m[256];
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    uint li = gl_LocalInvocationIndex;
+    float dmin = 1.0;
+    if (all(lessThan(p, pc.size))) {
+        bool swz = (pc.flags & 1) != 0;
+        vec4 fin = texelFetch(finalColor, p, 0);
+        vec4 hud = texelFetch(hudColor, p, 0);
+        if (swz) hud = hud.bgra;
+        float wd = texelFetch(worldDepth, p, 0).r;
+        float hd = texelFetch(handDepth, p, 0).r;
+        dmin = wd;
+
+        bool hand = hd < HAND && hd < wd - 1.0e-6;
+        bool gui = any(greaterThan(abs(fin.rgb - hud.rgb), vec3(1.5 / 255.0)));
+        bool inverted = gui && all(lessThan(abs(fin.rgb - (1.0 - hud.rgb)), vec3(2.0 / 255.0)));
+        bool multiplied = false;
+        vec3 factor = vec3(1.0);
+        if (gui && !inverted && all(greaterThan(hud.rgb, vec3(6.0 / 255.0)))) {
+            vec3 r = fin.rgb / hud.rgb;
+            float tol = 0.03 + 2.0 / (255.0 * min(hud.r, min(hud.g, hud.b)));
+            multiplied = all(lessThanEqual(r, vec3(1.0 + tol)))
+                    && max(r.r, max(r.g, r.b)) - min(r.r, min(r.g, r.b)) < tol;
+            factor = min(r, vec3(1.0));
+        }
+
+        vec4 o;
+        vec3 finOut = swz ? fin.bgr : fin.rgb;
+        if (hand) o = vec4(finOut, 192.0 / 255.0);
+        else if (gui && !inverted && !multiplied) o = vec4(finOut, 1.0);
+        else if (inverted) o = vec4(0.0, 0.0, 0.0, 64.0 / 255.0);
+        else if (multiplied) o = vec4(swz ? factor.bgr : factor, 128.0 / 255.0);
+        else o = vec4(0.0);
+        imageStore(overlay, p, o);
+    }
+
+    m[li] = dmin;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (li < s) m[li] = min(m[li], m[li + s]);
+        barrier();
+    }
+    if (li == 0u) imageStore(tileMin, ivec2(gl_WorkGroupID.xy), vec4(m[0]));
+}

@@ -165,6 +165,14 @@ public class Vulkan {
     private static VkQueue presentQueue;
 
     private static final int frameQueueSize = 3; // Triple-buffered frames in flight
+    /** Frames the CPU may record ahead of the GPU; the swapchain may have more images than this. */
+    public static final int FRAMES_IN_FLIGHT = frameQueueSize;
+    /**
+     * Swapchain image count, fixed the first time: per-image resources are sized once. Frame generation (on at
+     * start-up) asks for three spare images, used by generated frames and presents held for pacing.
+     */
+    private static int swapImageCount = -1;
+    private static boolean swapchainStorage, storageWithoutFormat;
 
     private static long swapChain;
     private static List<Long> swapChainImages;
@@ -266,7 +274,12 @@ public class Vulkan {
     }
 
     public static void cleanUp() {
-        vkDeviceWaitIdle(device);
+        net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+        try {
+            vkDeviceWaitIdle(device);
+        } finally {
+            net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+        }
 
         // Save PSO cache to disk for faster startup next time
         Pipeline.savePipelineCacheToDisk();
@@ -479,6 +492,11 @@ public class Vulkan {
                 deviceFeatures.drawIndirectFirstInstance(true);
                 drawIndirectFirstInstanceSupported = true;
             }
+            // Frame generation writes its frame straight into the swapchain image.
+            if (availableFeatures.shaderStorageImageWriteWithoutFormat()) {
+                deviceFeatures.shaderStorageImageWriteWithoutFormat(true);
+                storageWithoutFormat = true;
+            }
             // Needed for the block selection outline, which Minecraft draws with glLineWidth(2).
             if (availableFeatures.wideLines()) {
                 deviceFeatures.wideLines(true);
@@ -575,7 +593,8 @@ public class Vulkan {
             VkExtent2D extent = chooseSwapExtent(swapChainSupport.capabilities);
 
 //            IntBuffer imageCount = stack.ints(Math.max(swapChainSupport.capabilities.minImageCount(), 2));
-            IntBuffer imageCount = stack.ints(frameQueueSize);
+            if (swapImageCount < 0) swapImageCount = frameQueueSize + (net.vulkanmod.vulkan.framegen.FrameGen.wanted() ? 3 : 0);
+            IntBuffer imageCount = stack.ints(Math.max(swapImageCount, swapChainSupport.capabilities.minImageCount()));
 
             if(swapChainSupport.capabilities.maxImageCount() > 0 && imageCount.get(0) > swapChainSupport.capabilities.maxImageCount()) {
                 imageCount.put(0, swapChainSupport.capabilities.maxImageCount());
@@ -603,7 +622,26 @@ public class Vulkan {
             frameGenConfigured = net.vulkanmod.vulkan.framegen.FrameGen.wanted()
                     && (swapChainSupport.capabilities.supportedUsageFlags() & transfer) == transfer
                     && isFourByteColor(swapChainImageFormat);
-            createInfo.imageUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (frameGenConfigured ? transfer : 0));
+            // The end-of-frame pass samples the finished image (SAMPLED) and the generated frame is written
+            // into the swapchain image directly when it supports storage (STORAGE).
+            int usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            swapchainStorage = false;
+            if (frameGenConfigured) {
+                usage |= transfer;
+                int supported = swapChainSupport.capabilities.supportedUsageFlags();
+                if ((supported & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                else frameGenConfigured = false;
+                if (frameGenConfigured && (supported & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
+                    VkFormatProperties fp = VkFormatProperties.callocStack(stack);
+                    vkGetPhysicalDeviceFormatProperties(physicalDevice, swapChainImageFormat, fp);
+                    if ((fp.optimalTilingFeatures() & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0) {
+                        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+                        swapchainStorage = true;
+                    }
+                }
+                if (!frameGenConfigured) usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            }
+            createInfo.imageUsage(usage);
 
             QueueFamilyIndices indices = findQueueFamilies(physicalDevice);
 
@@ -1057,7 +1095,13 @@ public class Vulkan {
             submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             submitInfo.pCommandBuffers(stack.pointers(immediateCmdBuffer));
 
-            int result = vkQueueSubmit(graphicsQueue, submitInfo, immediateFence);
+            int result;
+            net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+            try {
+                result = vkQueueSubmit(graphicsQueue, submitInfo, immediateFence);
+            } finally {
+                net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+            }
             if (result != VK_SUCCESS) {
                 // Nothing would ever signal the fence: waiting on it would hang the client thread.
                 vkResetCommandBuffer(immediateCmdBuffer, 0);
@@ -1297,6 +1341,15 @@ public class Vulkan {
     }
 
     public static List<Long> getSwapChainImages() { return swapChainImages; }
+
+    public static List<Long> getSwapChainImageViews() { return swapChainImageViews; }
+
+    public static int getSwapChainImageFormat() { return swapChainImageFormat; }
+
+    /** The swapchain images can be written by a compute shader. */
+    public static boolean isSwapchainStorage() { return swapchainStorage; }
+
+    public static boolean supportsStorageWithoutFormat() { return storageWithoutFormat; }
 
     public static long getRenderPass()
     {

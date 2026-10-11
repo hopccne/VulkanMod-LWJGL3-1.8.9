@@ -109,6 +109,10 @@ public final class VulkanModConfig {
             "frameGen", "Frame Generation",
             "An extra frame between real ones: the last frame moved to the camera half way to the next. No added input lag", false);
 
+    public static final Option LATE_INPUT = add(Option.Category.PERFORMANCE,
+            "lateInput", "Late Input Sampling",
+            "Reads mouse and keyboard again right after waiting for the GPU, so each frame starts from the newest input (less input lag)", true);
+
     public static final Option FRAME_GEN_TINT = add(Option.Category.PERFORMANCE,
             "frameGenTint", "Frame Gen Debug Tint",
             "Tints the generated frames so you can tell them apart from the real ones", false)

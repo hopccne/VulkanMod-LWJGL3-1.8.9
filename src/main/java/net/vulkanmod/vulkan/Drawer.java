@@ -178,7 +178,7 @@ public class Drawer {
     public static Pipeline.LogicOpState currentLogicOpState = Pipeline.DEFAULT_LOGICOP_STATE;
     public static Pipeline.ColorMask currentColorMask = Pipeline.DEFAULT_COLORMASK;
 
-    public static boolean shouldRecreate = false;
+    public static volatile boolean shouldRecreate = false;
     public static boolean rebuild = false;
     public static boolean skipRendering = false;
     private boolean renderPassStarted = false;
@@ -189,7 +189,9 @@ public class Drawer {
 
     public Drawer(int VBOSize, int UBOSize) {
         device = Vulkan.getDevice();
-        MAX_FRAMES_IN_FLIGHT = getSwapChainImages().size();
+        // Frames in flight are not the image count: frame generation asks for spare swapchain images,
+        // which must not let the CPU run further ahead (that would be input lag).
+        MAX_FRAMES_IN_FLIGHT = Math.min(getSwapChainImages().size(), Vulkan.FRAMES_IN_FLIGHT);
         vertexBuffers = new VertexBuffer[MAX_FRAMES_IN_FLIGHT];
         for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
             vertexBuffers[i] = new VertexBuffer(VBOSize, MemoryTypes.HOST_MEM);
@@ -524,6 +526,8 @@ public class Drawer {
         final long tFence = PerformanceProfiler.now();
         vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
         if (PerformanceProfiler.ENABLED) PerformanceProfiler.fenceWaitNs += PerformanceProfiler.now() - tFence;
+        // The input was read before that wait: read it again, before anything of this frame is recorded.
+        net.vulkanmod.vulkan.framegen.FrameGen.lateInput();
 
         // Baseline for the frame: no chunk offset, and no camera matrix until setupTerrain
         // establishes one (a menu frame never renders terrain at all).
@@ -568,8 +572,20 @@ public class Drawer {
         final long tAcquire = PerformanceProfiler.now();
         try (MemoryStack stack = stackPush()) {
             IntBuffer pImageIndex = stack.mallocInt(1);
-            int vkResult = vkAcquireNextImageKHR(device, Vulkan.getSwapChain(), VUtil.UINT64_MAX,
-                    imageAvailableSemaphores.get(currentFrame), VK_NULL_HANDLE, pImageIndex);
+            // The swapchain is shared with the frame generation presenter thread. Never wait holding the
+            // lock: that thread needs it to present the images this wait is for.
+            int vkResult;
+            while (true) {
+                net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+                try {
+                    vkResult = vkAcquireNextImageKHR(device, Vulkan.getSwapChain(), 0L,
+                            imageAvailableSemaphores.get(currentFrame), VK_NULL_HANDLE, pImageIndex);
+                } finally {
+                    net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+                }
+                if (vkResult != VK_TIMEOUT && vkResult != VK_NOT_READY) break;
+                java.util.concurrent.locks.LockSupport.parkNanos(200_000L);
+            }
 
             if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR || shouldRecreate) {
                 shouldRecreate = false;
@@ -873,8 +889,16 @@ public class Drawer {
             vkResetFences(device, stack.longs(inFlightFences.get(currentFrame)));
 
             final long tSubmit = PerformanceProfiler.now();
+            // A binary semaphore cannot be signalled again before its previous wait was issued.
+            net.vulkanmod.vulkan.framegen.FrameGen.awaitSemaphoreFree(currentFrame);
             int vkResult;
-            if ((vkResult = vkQueueSubmit(getGraphicsQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
+            net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+            try {
+                vkResult = vkQueueSubmit(getGraphicsQueue(), submitInfo, inFlightFences.get(currentFrame));
+            } finally {
+                net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+            }
+            if (vkResult != VK_SUCCESS) {
                 vkResetFences(device, stack.longs(inFlightFences.get(currentFrame)));
                 throw new RuntimeException("Failed to submit draw command buffer: " + vkResult);
             }
@@ -890,7 +914,16 @@ public class Drawer {
             presentInfo.pImageIndices(stack.ints(imageIndex));
 
             final long tPresent = PerformanceProfiler.now();
-            int presentResult = vkQueuePresentKHR(getPresentQueue(), presentInfo);
+            // With frame generation the presenter thread issues every present, in display order.
+            int presentResult = VK_SUCCESS;
+            if (!net.vulkanmod.vulkan.framegen.FrameGen.deferRealPresent(imageIndex, getSwapChain(), renderFinishedSemaphores.get(currentFrame), currentFrame)) {
+                net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+                try {
+                    presentResult = vkQueuePresentKHR(getPresentQueue(), presentInfo);
+                } finally {
+                    net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+                }
+            }
             if (PerformanceProfiler.ENABLED) {
                 PerformanceProfiler.drawFramePresentNs += PerformanceProfiler.now() - tPresent;
             }
@@ -915,6 +948,7 @@ public class Drawer {
 
     private void recreateSwapChain() {
         net.vulkanmod.vulkan.framegen.FrameGen.invalidate();
+        net.vulkanmod.vulkan.framegen.FrameGen.drainPresenter();
         // Close any open transfer recording first: the wait below recycles the transfer pool, and
         // a buffer still being recorded into would be handed out again underneath us.
         TransferQueue.endRecording();
@@ -952,7 +986,13 @@ public class Drawer {
     }
 
     public void rebuildInstance() {
-        vkDeviceWaitIdle(device);
+        net.vulkanmod.vulkan.framegen.FrameGen.drainPresenter();
+        net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+        try {
+            vkDeviceWaitIdle(device);
+        } finally {
+            net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+        }
         Vulkan.recreateSwapChain();
         INSTANCE = new Drawer();
     }

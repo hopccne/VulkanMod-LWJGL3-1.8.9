@@ -193,7 +193,13 @@ public class TransferQueue {
             submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             submitInfo.pCommandBuffers(stack.pointers(commandBuffer.handle));
 
-            int result = vkQueueSubmit(Vulkan.getGraphicsQueue(), submitInfo, fence);
+            int result;
+            net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.lock();
+            try {
+                result = vkQueueSubmit(Vulkan.getGraphicsQueue(), submitInfo, fence);
+            } finally {
+                net.vulkanmod.vulkan.framegen.FrameGen.QUEUE_LOCK.unlock();
+            }
             if (result != VK_SUCCESS) {
                 // Nothing will ever signal the fence — never hand it out to be waited on.
                 vkResetFences(device, fence);
