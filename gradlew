@@ -117,6 +117,64 @@ esac
 CLASSPATH=$APP_HOME/gradle/wrapper/gradle-wrapper.jar
 
 
+# Pick a JDK this Gradle can actually run on.
+#
+# The build needs Java 17 exactly, and that is squeezed from both sides: fabric-loom 1.0 refuses
+# anything below 17, and Gradle 7.4.1 -- which loom 1.0 pins -- has a Groovy that cannot read class
+# files newer than 17, so a newer JDK dies with "Unsupported class file major version" before the
+# project is even parsed.
+#
+# The mod itself is compiled to Java 8 bytecode and runs on Java 8 and later. Which JDK someone
+# happens to have as their system default should not decide whether the build works, so this finds
+# a 17 when the default is not one.
+#
+# Only JAVA_HOME for this build is changed, and only when the current one is out of range. Set
+# GRADLE_JDK_NO_AUTOSELECT=1 to keep whatever is already configured.
+vulkanmod_java_major() {
+    # "11.0.2" -> 11, "1.8.0_402" -> 8, "26.0.2.1" -> 26
+    "$1" -version 2>&1 | awk -F'"' '/version/ {
+        split($2, v, /[._]/)
+        print (v[1] == 1) ? v[2] : v[1]
+        exit
+    }'
+}
+
+if [ -z "${GRADLE_JDK_NO_AUTOSELECT:-}" ] ; then
+    vulkanmod_current_java=""
+    if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ] ; then
+        vulkanmod_current_java="$JAVA_HOME/bin/java"
+    elif command -v java >/dev/null 2>&1 ; then
+        vulkanmod_current_java="$( command -v java )"
+    fi
+
+    if [ -n "$vulkanmod_current_java" ] ; then
+        vulkanmod_major="$( vulkanmod_java_major "$vulkanmod_current_java" )"
+        case "$vulkanmod_major" in
+            17) ;;   # already the one the build needs
+            *)
+                for vulkanmod_candidate in \
+                        "${JAVA_HOME_17_X64:-}" \
+                        /usr/lib/jvm/java-17-openjdk /usr/lib/jvm/java-17-openjdk-amd64 \
+                        /usr/lib/jvm/temurin-17-jdk /usr/lib/jvm/java-17 \
+                        /usr/lib/jvm/adoptopenjdk-17-hotspot /opt/java/openjdk-17 \
+                        /Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home ; do
+                    [ -n "$vulkanmod_candidate" ] || continue
+                    [ -x "$vulkanmod_candidate/bin/java" ] || continue
+                    JAVA_HOME="$vulkanmod_candidate"
+                    export JAVA_HOME
+                    echo "gradlew: Java $vulkanmod_major cannot build this project; using $JAVA_HOME" >&2
+                    break
+                done
+                if [ "$( vulkanmod_java_major "${JAVA_HOME:-/nonexistent}/bin/java" 2>/dev/null )" = "$vulkanmod_major" ] ; then
+                    echo "gradlew: warning - no JDK 17 found, and Java $vulkanmod_major cannot build this project." >&2
+                    echo "gradlew: install a JDK 17 or point JAVA_HOME at one." >&2
+                    echo "gradlew: this affects building only; the mod runs on Java 8 and later." >&2
+                fi
+                ;;
+        esac
+    fi
+fi
+
 # Determine the Java command to use to start the JVM.
 if [ -n "$JAVA_HOME" ] ; then
     if [ -x "$JAVA_HOME/jre/sh/java" ] ; then
