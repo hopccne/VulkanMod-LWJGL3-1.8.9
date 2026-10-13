@@ -1,33 +1,39 @@
 #version 450
 
-// Frame generation: the last real frame, reprojected to the camera half way to the next one.
+// Frame generation (MGL-Fast, see MGL.md): the last real frame, reprojected to a camera between it and the
+// next one (phase alpha = m/M, M = frames per real frame).
 //
-// Geometry (see ANALISIS_MGL_E2.md). The forward map sends a source pixel with NDC position n and
-// depth d to h = A·[n,1] + d·b in homogeneous generated coordinates (A: 3x3, b: 3-vector, both from
-// the camera matrices). Multiplying by A^-1, an output pixel y is reached from the source position
+// Geometry. The forward map sends a source pixel with NDC position n and depth d to h = A·[n,1] + d·b in
+// homogeneous generated coordinates. An output pixel y is reached from the source position
 //
 //     n(d) = x' + d·k,     x' = dehom(A^-1·[y,1]),     k = c_w·x' − c_xy,     c = A^-1·b
 //
-// exactly: the source of every output pixel lies on a fixed line (the epipolar line), parametrised by
-// the source depth itself. Finding it is the 1D problem D(n(d)) = d, solved here by secant steps that
-// cost one depth fetch each. With no camera translation k = 0 and the frame is a single homography.
-// Two seeds (the point at infinity, d = 1, and the surface over the output pixel) cover the
-// background and the foreground of an edge; when both converge the nearer one wins. With no root
-// (disocclusion) the background end of the line is used, which is where the revealed area lies.
+// exactly: the source lies on a line parametrised by its own depth. In source pixels p(d) = p0 + d·kp, and
+// the problem is the 1D equation f(d) = D(p(d)) − d = 0. With no camera translation kp = 0 (homography).
 //
-// Occluder certificate. A nearer surface reaching this pixel is a root at a smaller d, and between it
-// and the root found f(d) = D(n(d)) − d turns negative. The line is walked from the root toward
-// nearer depths in 8 px steps: a step whose 16x16 tiles have a minimum depth not below the line's
-// depth there has f ≥ 0 throughout and is skipped; otherwise it is sampled every 2 px for a sign
-// change, which seeds the search for the nearer root. The walk ends where the line is nearer than
-// the whole frame's minimum depth, past which no root can exist.
+// The depth of a source surface along the generated pixel's ray grows with d, so the visible root is the
+// one with the smallest d, and roots are compared by d alone.
+//
+// Regime 0. The normalized depth of a 3D plane is affine in screen space. Per 8x8 tile the resolve pass
+// fitted D ≈ d0 + g·(p − c) with largest residual E; on that plane the root is closed form,
+// d = (d0 + g·(p0 − c)) / (1 − g·kp), and it is off by at most E·|kp| / |1 − g·kp| pixels. When the
+// source point falls in the tile whose plane was used and that bound is below 0.05 px, no depth is read.
+// Regime 1 (bound < 1.5 px): one Newton step from the planar root with slope g·kp, then the search.
+// Regime 2 (edges): search front to back, the surface over the pixel first, then the far end (d = 1).
+// The search takes secant steps (also when the two points straddle the root) and, when the secant would
+// not improve, half a fixed-point step (Krasnoselskii–Mann).
+//
+// Occluder certificate. A nearer surface reaching this pixel is a root at a smaller d. The line is walked
+// toward nearer depths in 8 px steps; on a step, every tile its box touches gives a lower bound of D,
+// the tile minimum or its plane minus E' (E plus half a pixel of slope, for the nearest-texel reads),
+// and f over the step is affine in that bound, so two endpoint checks prove f > 0: a sloped surface no
+// longer occludes itself. Steps that fail are sampled every 2 px for a sign change, which seeds the
+// search for the nearer root. The walk ends where the line is nearer than the whole frame's minimum.
 //
 // Captures of the last real frame: A, the world before the hand (depth, and colour without a shader
-// pack); B, the image right before the GUI; the depth after the hand; and the final image. GUI pixels
-// (final != B) and hand pixels (nearer after the hand than in A) are attached to the screen and stay
-// where they are. Everything else is the world, taken from B so that the full screen overlays
-// (vignette) come along, or, without a shader pack, from A where the hand covered it in B. That
-// classification is made once per real frame by framegen_resolve.comp, into the overlay image.
+// pack); B, the image right before the GUI; and the overlay image of framegen_resolve.comp, which says
+// per pixel whether it is world (reprojected), screen attached (copied) or world under an inverted or
+// multiplicative overlay (reprojected, then the overlay is reapplied).
 //
 // With a shader pack (flag 2) B is the processed image and reads as plain RGB; without one the captures
 // are bitwise copies of the swapchain. Flag 4 swaps red and blue on output and flag 8 encodes sRGB, so
@@ -39,7 +45,8 @@ layout(binding = 0) uniform sampler2D worldColor;   // A (not used with a shader
 layout(binding = 1) uniform sampler2D worldDepth;   // A depth (Vulkan convention, 0..1)
 layout(binding = 2) uniform sampler2D hudColor;     // B: before the GUI
 layout(binding = 3) uniform sampler2D overlay;      // per pixel: what to do (see framegen_resolve.comp)
-layout(binding = 6) uniform sampler2D tileMinDepth; // min of worldDepth per 16x16 tile
+layout(binding = 6) uniform sampler2D tileMinDepth; // min of worldDepth per 8x8 tile
+layout(binding = 8) uniform sampler2D tilePlane;    // per 8x8 tile: plane (d0, gx, gy) about its centre, residual E
 layout(binding = 7) uniform sampler2D minDepth;     // min of worldDepth over the frame (1x1)
 #ifdef DIRECT_OUT
 layout(binding = 5) uniform writeonly image2D outImage;          // the swapchain image itself
@@ -52,8 +59,6 @@ layout(push_constant) uniform PushConstants {
     vec4 ainv1;
     vec4 ainv2;
     vec4 c;            // A^-1·b: (c_x, c_y, c_w)
-    vec4 zrow;         // rows z and w of the forward map, for the depth of a candidate in the generated view
-    vec4 wrow;
     ivec2 size;
     int flags;         // 1 = tint (debug), 2 = shader pack, 4 = swap red/blue on output, 8 = sRGB output
     int iterations;
@@ -61,7 +66,8 @@ layout(push_constant) uniform PushConstants {
 
 const float CONVERGED_PX = 0.05;   // stop iterating below this error
 const float ACCEPT_PX = 0.5;       // a root within half a pixel is the surface
-const int TILE = 16, STEP_PX = 8, MAX_STEPS = 16;
+const int TILE = 8, STEP_PX = 8, MAX_STEPS = 16;
+const float NEWTON_PX = 1.5;    // regime 1 below this planar bound
 
 vec2 toNdc(vec2 p) {
     // The viewport is flipped (y = height, height = -height), as in the rest of the renderer.
@@ -102,51 +108,71 @@ vec4 encodeOut(vec4 c) {
     return (pc.flags & 4) != 0 ? c.bgra : c;
 }
 
-// Depth of the source point on the line at parameter d, seen from the generated camera.
-float outDepth(vec2 xr, vec2 k, float d) {
-    vec4 q = vec4(xr + d * k, d, 1.0);
-    return dot(pc.zrow, q) / dot(pc.wrow, q);
-}
-
-// Solves D(n(d)) = d from d0. Returns d; err = remaining error in pixels; far = deepest depth seen.
-float solve(vec2 xr, vec2 k, float kpx, float d0, out float err, inout float far) {
-    float da = d0;
-    float fa = depthAt(toPixel(xr + da * k)) - da;
+// Solves D(p0 + d·kp) = d from the point (da, fa = f(da)) and a first step db. Returns d; err = remaining
+// error in pixels; far = deepest depth seen.
+float solve(vec2 p0, vec2 kp, float kpx, float da, float fa, float db, out float err, inout float far) {
     far = max(far, da + fa);
-    float db = clamp(da + fa, 0.0, 1.0);             // first step: fixed point
-    float fb = depthAt(toPixel(xr + db * k)) - db;
+    float fb = depthAt(p0 + db * kp) - db;
     far = max(far, db + fb);
     for (int it = 0; it < pc.iterations && abs(fb) * kpx > CONVERGED_PX; it++) {
         float den = fb - fa;
-        // Secant (order ~1.6, same fetches as the fixed point). When it would not improve, half a fixed-point
-        // step (Krasnoselskii–Mann): it converges where the plain step oscillates (ESTUDIO_FRAME_WARP.md, T4).
-        float dn = (abs(fb) < abs(fa) && abs(den) > 1.0e-12) ? db - fb * (db - da) / den : db + 0.5 * fb;
+        bool sec = (abs(fb) < abs(fa) || fa * fb < 0.0) && abs(den) > 1.0e-12;
+        float dn = sec ? db - fb * (db - da) / den : db + 0.5 * fb;
         da = db; fa = fb;
         db = clamp(dn, 0.0, 1.0);
-        fb = depthAt(toPixel(xr + db * k)) - db;
+        fb = depthAt(p0 + db * kp) - db;
         far = max(far, db + fb);
     }
     err = abs(fb) * kpx;
     return db;
 }
 
+// From a seed: a fixed-point step, then the search.
+float solveFrom(vec2 p0, vec2 kp, float kpx, float d0, out float err, inout float far) {
+    float f0 = depthAt(p0 + d0 * kp) - d0;
+    return solve(p0, kp, kpx, d0, f0, clamp(d0 + f0, 0.0, 1.0), err, far);
+}
+
+ivec2 tileOf(vec2 p) {
+    return ivec2(floor(p / float(TILE)));
+}
+
+bool tileInside(ivec2 t, ivec2 tiles) {
+    return all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, tiles));
+}
+
+// f > 0 over the step [dlo, dhi] as far as tile t can tell (tiles off screen hold no surface).
+bool tileClear(ivec2 t, ivec2 tiles, vec2 p0, vec2 kp, float dlo, float dhi) {
+    if (!tileInside(t, tiles)) return true;
+    if (texelFetch(tileMinDepth, t, 0).r >= dhi) return true;
+    vec4 pl = texelFetch(tilePlane, t, 0);
+    vec2 c = vec2(t * TILE) + 0.5 * float(TILE);
+    float ep = pl.w + 0.5 * (abs(pl.y) + abs(pl.z));
+    float lhi = pl.x + dot(pl.yz, p0 + dhi * kp - c) - ep - dhi;
+    float llo = pl.x + dot(pl.yz, p0 + dlo * kp - c) - ep - dlo;
+    return min(lhi, llo) > 0.0;
+}
+
 // The nearest root of the line at a depth below d, or -1 if there is provably none (within MAX_STEPS).
-float nearerRoot(vec2 xr, vec2 k, float kpx, float d) {
+float nearerRoot(vec2 p0, vec2 kp, float kpx, float d) {
     float gmin = texelFetch(minDepth, ivec2(0), 0).r;
     ivec2 tiles = textureSize(tileMinDepth, 0);
     float pxd = 1.0 / kpx;                              // depth units per pixel along the line
     for (int j = 0; j < MAX_STEPS; j++) {
         float dhi = d - float(j * STEP_PX + 1) * pxd;
-        float dlo = dhi - float(STEP_PX - 1) * pxd;
+        float dlo = max(dhi - float(STEP_PX - 1) * pxd, 0.0);
         if (dhi <= gmin) break;                         // nearer than anything in the frame
-        vec2 p0 = toPixel(xr + dhi * k), p1 = toPixel(xr + dlo * k);
-        if (any(lessThan(p0, vec2(0.0))) || any(greaterThanEqual(p0, vec2(pc.size)))) break;
-        float tm = min(texelFetch(tileMinDepth, clamp(ivec2(p0) / TILE, ivec2(0), tiles - 1), 0).r,
-                       texelFetch(tileMinDepth, clamp(ivec2(p1) / TILE, ivec2(0), tiles - 1), 0).r);
-        if (tm >= dhi) continue;                        // f >= 0 over the whole step
+        vec2 a0 = p0 + dhi * kp, a1 = p0 + dlo * kp;
+        if (any(lessThan(a0, vec2(0.0))) || any(greaterThanEqual(a0, vec2(pc.size)))) break;
+        ivec2 t0 = tileOf(a0), t1 = tileOf(a1);
+        // The step is shorter than a tile: its box touches at most these four.
+        if (tileClear(t0, tiles, p0, kp, dlo, dhi) && tileClear(t1, tiles, p0, kp, dlo, dhi)
+                && (t0.x == t1.x || t0.y == t1.y
+                    || (tileClear(ivec2(t1.x, t0.y), tiles, p0, kp, dlo, dhi)
+                        && tileClear(ivec2(t0.x, t1.y), tiles, p0, kp, dlo, dhi)))) continue;
         for (int q = 0; q < STEP_PX / 2; q++) {
             float dq = dhi - float(q * 2) * pxd;
-            if (depthAt(toPixel(xr + dq * k)) - dq < -1.0e-7) return dq;
+            if (depthAt(p0 + dq * kp) - dq < -1.0e-7) return dq;
         }
     }
     return -1.0;
@@ -184,34 +210,72 @@ void main() {
     }
     vec2 xr = g.xy / g.z;
     vec2 k = pc.c.z * xr - pc.c.xy;
-    float kpx = length(k * vec2(pc.size) * 0.5);       // pixels moved per unit of source depth
+    vec2 p0 = toPixel(xr);
+    vec2 kp = vec2(k.x * 0.5 * float(pc.size.x), -k.y * 0.5 * float(pc.size.y));   // pixels per unit of depth
+    float kpx = length(kp);
 
-    float d;
-    if (kpx * 1.0 < CONVERGED_PX) {
-        // No parallax on this line: the homography alone is exact.
-        d = 1.0;
-    } else {
-        float far = -1.0, e1, e2;
-        float d1 = solve(xr, k, kpx, 1.0, e1, far);
-        bool ok1 = e1 < ACCEPT_PX;
-        d = d1;
-        // A foreground surface can only be missed if the surface over this pixel is a different one.
-        float dSeed = depthAt(x);
-        if (!ok1 || abs(dSeed - d1) * kpx > 1.0) {
-            float d2 = solve(xr, k, kpx, dSeed, e2, far);
-            bool ok2 = e2 < ACCEPT_PX;
-            if (ok2 && (!ok1 || outDepth(xr, k, d2) < outDepth(xr, k, d1))) d = d2;
-            else if (!ok1) d = far;     // disocclusion: the background end of the line
+    float d = 1.0;
+    if (kpx >= CONVERGED_PX) {
+        bool found = false;
+        float far = -1.0, err;
+
+        // Regime 0/1: the plane of the tile the source point falls in. Start from the tile under the
+        // pixel itself and follow the source point, at most three tiles.
+        ivec2 tiles = textureSize(tilePlane, 0);
+        ivec2 t = tileOf(x);
+        float bound = 1.0e30, dp = 1.0, slope = 0.0;
+        for (int i = 0; i < 3 && tileInside(t, tiles); i++) {
+            vec4 pl = texelFetch(tilePlane, t, 0);
+            float s = dot(pl.yz, kp), den = 1.0 - s;
+            if (abs(den) < 0.1) break;                  // nearly tangent: no closed form
+            vec2 c = vec2(t * TILE) + 0.5 * float(TILE);
+            float r = (pl.x + dot(pl.yz, p0 - c)) / den;
+            ivec2 nt = tileOf(p0 + clamp(r, 0.0, 1.0) * kp);
+            if (nt == t && r >= 0.0 && r <= 1.0) {
+                bound = pl.w * kpx / abs(den);
+                dp = r;
+                slope = s;
+                break;
+            }
+            t = nt;
         }
-        float seed = nearerRoot(xr, k, kpx, d);
+        if (bound < CONVERGED_PX) {
+            d = dp;
+            found = true;
+        } else if (bound < NEWTON_PX) {
+            float f0 = depthAt(p0 + dp * kp) - dp;
+            float d1 = solve(p0, kp, kpx, dp, f0, clamp(dp + f0 / (1.0 - slope), 0.0, 1.0), err, far);
+            if (err < ACCEPT_PX) {
+                d = d1;
+                found = true;
+            }
+        }
+
+        // Regime 2: front to back.
+        if (!found) {
+            float d1 = solveFrom(p0, kp, kpx, depthAt(x), err, far);
+            if (err < ACCEPT_PX) {
+                d = d1;
+                found = true;
+            } else {
+                float d2 = solveFrom(p0, kp, kpx, 1.0, err, far);
+                if (err < ACCEPT_PX) {
+                    d = d2;
+                    found = true;
+                } else {
+                    d = clamp(far, 0.0, 1.0);           // disocclusion: the background end of the line
+                }
+            }
+        }
+
+        float seed = nearerRoot(p0, kp, kpx, d);
         if (seed >= 0.0) {
-            float e3;
-            float d3 = solve(xr, k, kpx, seed, e3, far);
-            if (e3 < ACCEPT_PX && outDepth(xr, k, d3) < outDepth(xr, k, d)) d = d3;
+            float d3 = solveFrom(p0, kp, kpx, seed, err, far);
+            if (err < ACCEPT_PX && d3 < d) d = d3;
         }
     }
 
-    vec4 color = sourceColor(toPixel(xr + d * k));
+    vec4 color = sourceColor(p0 + d * kp);
     color.rgb *= m;
     if (inverted) color.rgb = 1.0 - color.rgb;
     if ((pc.flags & 1) != 0) color.rgb = mix(color.rgb, vec3(0.0, 0.0, 1.0), 0.35);

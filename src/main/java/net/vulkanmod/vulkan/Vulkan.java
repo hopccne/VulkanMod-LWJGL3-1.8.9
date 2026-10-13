@@ -593,7 +593,10 @@ public class Vulkan {
             VkExtent2D extent = chooseSwapExtent(swapChainSupport.capabilities);
 
 //            IntBuffer imageCount = stack.ints(Math.max(swapChainSupport.capabilities.minImageCount(), 2));
-            if (swapImageCount < 0) swapImageCount = frameQueueSize + (net.vulkanmod.vulkan.framegen.FrameGen.wanted() ? 3 : 0);
+            // Frame generation: one spare image per generated frame of a real one, plus two for presents held
+            // for pacing (3 with MGL-Fast, 5 with 4x).
+            if (swapImageCount < 0) swapImageCount = frameQueueSize + (net.vulkanmod.vulkan.framegen.FrameGen.wanted()
+                    ? 2 + net.vulkanmod.vulkan.framegen.FrameGen.multiplier() - 1 : 0);
             IntBuffer imageCount = stack.ints(Math.max(swapImageCount, swapChainSupport.capabilities.minImageCount()));
 
             if(swapChainSupport.capabilities.maxImageCount() > 0 && imageCount.get(0) > swapChainSupport.capabilities.maxImageCount()) {

@@ -55,6 +55,11 @@ public class ShaderSPIRVUtils {
             throw new RuntimeException("Failed to create compiler options");
         }
 
+        // Compute shaders (frame generation) use subgroup operations: SPIR-V for Vulkan 1.2, the API version
+        // the device is created with.
+        if (shaderKind == ShaderKind.COMPUTE_SHADER)
+            shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
+
         long result = shaderc_compile_into_spv(compiler, source, shaderKind.kind, filename, "main", options);
 
         if(result == NULL) {

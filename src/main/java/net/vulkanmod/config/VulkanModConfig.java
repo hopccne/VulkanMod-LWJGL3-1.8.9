@@ -113,6 +113,11 @@ public final class VulkanModConfig {
             "lateInput", "Late Input Sampling",
             "Reads mouse and keyboard again right after waiting for the GPU, so each frame starts from the newest input (less input lag)", true);
 
+    public static final Option FRAME_GEN_MODE = slider(Option.Category.PERFORMANCE,
+            "frameGenMode", "Frame Gen Mode",
+            "Frames shown per real frame: 2 = MGL-Fast, 3 or 4 = MGL-Fast Multi-Frame. Takes effect after a restart (the swapchain image count is fixed at start)",
+            2, 4, 2);
+
     public static final Option FRAME_WARP = add(Option.Category.PERFORMANCE,
             "frameWarp", "Frame Warp",
             "Every frame shown is turned to the newest mouse input right before it goes out (like Reflex 2 Frame Warp): looking around responds at the display rate instead of the real frame rate", true)
