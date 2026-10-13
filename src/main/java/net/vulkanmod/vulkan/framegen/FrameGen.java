@@ -87,8 +87,6 @@ public final class FrameGen {
     private static boolean direct;
     private static long worldImage, worldMem, worldView;
     private static long depthImage, depthMem, depthView;
-    private static long hudImage, hudMem, hudView;
-    private static long hudDepthImage, hudDepthMem, hudDepthView;
     private static long overlayImage, overlayMem, overlayView;
     private static long outImage, outMem, outView;
     private static long tileImage, tileMem, tileView, minImage, minMem, minView;
@@ -120,7 +118,7 @@ public final class FrameGen {
 
     // Statistics
     private static int genCount, realCount, skippedBusy, skippedImage;
-    private static long captureNs, captureN;
+    private static long captureNs, captureN, copyNs;
     private static final AtomicLong genGpuNs = new AtomicLong(), genGpuN = new AtomicLong(),
             offsetNs = new AtomicLong(), offsetN = new AtomicLong(),
             realLatNs = new AtomicLong(), realLatN = new AtomicLong(),
@@ -282,11 +280,12 @@ public final class FrameGen {
         long oN = offsetN.getAndSet(0), oNs = offsetNs.getAndSet(0);
         Presenter pr = presenterThread;
         Initializer.LOGGER.info(String.format(
-                "[FrameGen] real=%d generated=%d skipped(slot/image)=%d/%d | gpu: frame=%.1fms capture=%.2fms generate=%.2fms"
+                "[FrameGen] real=%d generated=%d skipped(slot/image)=%d/%d | gpu: frame=%.1fms capture=%.2fms (copy A %.2f) generate=%.2fms"
                         + " | generated shown at %.0f%% of their slot (target 50%%) | images=%d %s",
                 realCount, genCount, skippedBusy, skippedImage,
                 pr != null ? pr.period / 1e6 : 0.0,
                 captureN > 0 ? captureNs / 1e6 / captureN : 0.0,
+                captureN > 0 ? copyNs / 1e6 / captureN : 0.0,
                 gN > 0 ? gNs / 1e6 / gN : 0.0,
                 oN > 0 && pr != null && pr.period > 0 ? 100.0 * oNs / oN / pr.period : 0.0,
                 Vulkan.getSwapChainImages().size(), direct ? "direct" : "copy") + " | " + latencyText()
@@ -295,6 +294,7 @@ public final class FrameGen {
         latched = 0;
         captureNs = 0;
         captureN = 0;
+        copyNs = 0;
     }
 
     /** The swapchain is being recreated: nothing captured so far matches the new one. */
@@ -309,29 +309,25 @@ public final class FrameGen {
     /** Whether there is something to capture at this point (the caller ends the render pass for it). */
     public static boolean canCapture(boolean hud) {
         if (!active() || !ensureResources()) return false;
-        return hud ? capturedWorld && !capturedHud : !capturedWorld;
+        if (hud) {
+            // Point B needs no copy: the end of the frame is compared with A directly (see captureFinal).
+            if (capturedWorld) capturedHud = true;
+            return false;
+        }
+        return !capturedWorld;
     }
 
     /**
-     * Records a copy of colour and depth into the real frame's command buffer. The render pass is not
-     * active: the caller ended it and resumes it after.
-     *
-     * @param hud false for point A (the world, before the hand), true for point B (hand and full
-     *            screen overlays drawn, HUD not yet)
+     * Records the copy of point A (the world, before the hand: colour and depth) into the real frame's
+     * command buffer, the only copy a real frame makes. The render pass is not active: the caller ended
+     * it and resumes it after.
      */
     public static void capture(VkCommandBuffer cb, int imageIndex, boolean hud) {
-        if (!hud) {
-            stamp(cb, 0, true);
-            copyColorDepth(cb, imageIndex, worldImage, depthImage);
-            stamp(cb, 0, false);
-            capturedWorld = true;
-        } else {
-            if (!capturedWorld) return;
-            stamp(cb, 1, true);
-            copyColorDepth(cb, imageIndex, hudImage, hudDepthImage);
-            stamp(cb, 1, false);
-            capturedHud = true;
-        }
+        if (hud) return;
+        stamp(cb, 0, true);
+        copyColorDepth(cb, imageIndex, worldImage, depthImage);
+        stamp(cb, 0, false);
+        capturedWorld = true;
     }
 
     private static void copyColorDepth(VkCommandBuffer cb, int imageIndex, long colorDst, long depthDst) {
@@ -376,7 +372,7 @@ public final class FrameGen {
         }
         // Each capture image is written once per frame before anything reads it; after the first frame all
         // four have been written (A before B), so from then on they are in SHADER_READ_ONLY.
-        if (colorDst == hudImage) capInit = true;
+        capInit = true;
     }
 
     /**
@@ -392,11 +388,10 @@ public final class FrameGen {
         int f = Drawer.getCurrentFrame();
         if (f >= MAX_FRAMES) return;
         stamp(cb, 2, true);
-        if (!capturedHud) {
-            copyColorDepth(cb, imageIndex, hudImage, hudDepthImage);
-            capturedHud = true;
-            restorePresentLayout(cb, imageIndex);
-        }
+        // The finished image is compared with A, the world before the hand: whatever differs (hand, GUI,
+        // full screen overlays) is attached to the screen, and A is the reprojection's source, so no
+        // second copy (B) is needed and the hand never smears into the world.
+        capturedHud = true;
         long color = Vulkan.getSwapChainImages().get(imageIndex);
         long colorView = Vulkan.getSwapChainImageViews().get(imageIndex);
         try (MemoryStack stack = stackPush()) {
@@ -455,17 +450,6 @@ public final class FrameGen {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, wr, null, null);
     }
 
-    /** After copyColorDepth outside a pass: the colour image back to PRESENT_SRC. */
-    private static void restorePresentLayout(VkCommandBuffer cb, int imageIndex) {
-        long color = Vulkan.getSwapChainImages().get(imageIndex);
-        try (MemoryStack stack = stackPush()) {
-            VkImageMemoryBarrier.Buffer b = VkImageMemoryBarrier.callocStack(1, stack);
-            barrier(b.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, null, null, b);
-        }
-    }
 
     // ------------------------------------------------------------------ frame warp (newest input)
 
@@ -1121,7 +1105,11 @@ public final class FrameGen {
             if (!stamped[f][spot]) continue;
             stamped[f][spot] = false;
             long d = queryDelta(2 * SLOTS + (f * 3 + spot) * 2);
-            if (d >= 0) { total += d; any = true; }
+            if (d >= 0) {
+                total += d;
+                any = true;
+                if (spot == 0) copyNs += d;
+            }
         }
         if (any) {
             captureNs += total;
@@ -1197,12 +1185,8 @@ public final class FrameGen {
         long[] r;
         r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, sampled, VK_IMAGE_ASPECT_COLOR_BIT);
         worldImage = r[0]; worldMem = r[1]; worldView = r[2];
-        r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, sampled, VK_IMAGE_ASPECT_COLOR_BIT);
-        hudImage = r[0]; hudMem = r[1]; hudView = r[2];
         r = newImage(width, height, df, sampled, VK_IMAGE_ASPECT_DEPTH_BIT);
         depthImage = r[0]; depthMem = r[1]; depthView = r[2];
-        r = newImage(width, height, df, sampled, VK_IMAGE_ASPECT_DEPTH_BIT);
-        hudDepthImage = r[0]; hudDepthMem = r[1]; hudDepthView = r[2];
         r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
         overlayImage = r[0]; overlayMem = r[1]; overlayView = r[2];
         r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1231,10 +1215,10 @@ public final class FrameGen {
     private static void destroyImages() {
         VkDevice device = Vulkan.getDevice();
         waitIdle();
-        for (long v : new long[] { worldView, depthView, hudView, hudDepthView, overlayView, outView, tileView, minView, planeView }) {
+        for (long v : new long[] { worldView, depthView, overlayView, outView, tileView, minView, planeView }) {
             vkDestroyImageView(device, v, null);
         }
-        long[][] im = { { worldImage, worldMem }, { depthImage, depthMem }, { hudImage, hudMem }, { hudDepthImage, hudDepthMem },
+        long[][] im = { { worldImage, worldMem }, { depthImage, depthMem }, 
                 { overlayImage, overlayMem }, { outImage, outMem }, { tileImage, tileMem }, { minImage, minMem }, { planeImage, planeMem } };
         for (long[] x : im) MemoryManager.freeImage(x[0], x[1]);
         ready = false;
@@ -1340,7 +1324,7 @@ public final class FrameGen {
     }
 
     private static void writeDescriptors(MemoryStack stack, long set, long target) {
-        long[] views = { worldView, depthView, hudView, overlayView, tileView, minView, planeView };
+        long[] views = { worldView, depthView, worldView, overlayView, tileView, minView, planeView };
         int[] bindings = { 0, 1, 2, 3, 6, 7, 8 };
         int[] layouts = { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -1363,7 +1347,9 @@ public final class FrameGen {
 
     /** Per frame index: the finished image changes every frame. Also the tile minima -> frame minimum set. */
     private static void writeResolveDescriptors(MemoryStack stack, int f, long finView) {
-        long[] views = { finView, hudView, hudDepthView, depthView };
+        // hudColor = A and handDepth = A's depth: the resolve pass sees no separate hand (the hand differs from
+        // A and is copied like the GUI), and the world under a multiplicative overlay is F / A.
+        long[] views = { finView, worldView, depthView, depthView };
         VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(9, stack);
         for (int i = 0; i < 4; i++) {
             VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);

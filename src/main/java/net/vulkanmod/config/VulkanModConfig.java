@@ -120,7 +120,7 @@ public final class VulkanModConfig {
 
     public static final Option FRAME_WARP = add(Option.Category.PERFORMANCE,
             "frameWarp", "Frame Warp",
-            "Every frame shown is turned to the newest mouse input right before it goes out (like Reflex 2 Frame Warp): looking around responds at the display rate instead of the real frame rate", true)
+            "Every frame shown is turned to the newest mouse input right before it goes out (like Reflex 2 Frame Warp): looking around responds at the display rate instead of the real frame rate (experimental)", false)
             .requires(FRAME_GEN);
 
     public static final Option FRAME_GEN_TINT = add(Option.Category.PERFORMANCE,
