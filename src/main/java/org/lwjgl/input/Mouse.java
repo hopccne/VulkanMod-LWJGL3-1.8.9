@@ -577,6 +577,16 @@ public class Mouse {
     /**
      * @return Movement on the x axis since last time getDX() was called.
      */
+    /** The movement accumulated since the last getDX(), without consuming it (frame warp reads it mid-frame). */
+    public static int peekDX() {
+        return dx;
+    }
+
+    /** The movement accumulated since the last getDY(), without consuming it. */
+    public static int peekDY() {
+        return dy;
+    }
+
     public static int getDX() {
 //        synchronized (OpenGLPackageAccess.global_lock) {
             int result = dx;

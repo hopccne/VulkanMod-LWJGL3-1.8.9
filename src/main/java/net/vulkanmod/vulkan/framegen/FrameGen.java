@@ -6,6 +6,8 @@ import net.vulkanmod.vulkan.Drawer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.compute.ComputePipeline;
 import net.vulkanmod.vulkan.memory.MemoryManager;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.entity.Entity;
 import org.joml.Matrix3d;
 import org.joml.Matrix4d;
 import org.joml.Matrix4f;
@@ -126,6 +128,9 @@ public final class FrameGen {
         double x, y, z;
         boolean valid;
         long inputTime;
+        /** When the camera was made (System.nanoTime), and the view pitch it was made with (degrees). */
+        long time;
+        float pitch;
 
         void set(Matrix4f p, Matrix4f v, double x, double y, double z) {
             proj.set(p);
@@ -136,7 +141,7 @@ public final class FrameGen {
 
         void copy(Camera o) {
             proj.set(o.proj); view.set(o.view);
-            x = o.x; y = o.y; z = o.z; valid = o.valid; inputTime = o.inputTime;
+            x = o.x; y = o.y; z = o.z; valid = o.valid; inputTime = o.inputTime; time = o.time; pitch = o.pitch;
         }
     }
 
@@ -207,10 +212,21 @@ public final class FrameGen {
         if (!active() || cur.valid || proj == null || view == null) return;
         cur.set(proj, view, x, y, z);
         cur.inputTime = frameInputTime;
+        cur.time = System.nanoTime();
+        Entity e0 = MinecraftClient.getInstance().getCameraEntity();
+        cur.pitch = e0 != null ? e0.pitch : 0f;
         if (!pending || !prev.valid) return;
         pending = false;
+        if (warpEnabled()) {
+            // Frame warp: the frame in between is made as late as possible, from the newest input
+            // (tick(), called while this frame is recorded; at the latest before it is submitted).
+            warpPending = true;
+            warpSeqA = realSubmitted;
+            return;
+        }
         try {
-            generate();
+            long pose = prev.inputTime != 0 && cur.inputTime != 0 ? (prev.inputTime + cur.inputTime) / 2 : 0L;
+            generate(prev, cur, 0.5, pose);
         } catch (RuntimeException e) {
             failed = true;
             Initializer.LOGGER.error("[FrameGen] disabled after an error", e);
@@ -256,7 +272,9 @@ public final class FrameGen {
                 captureN > 0 ? captureNs / 1e6 / captureN : 0.0,
                 gN > 0 ? gNs / 1e6 / gN : 0.0,
                 oN > 0 && pr != null && pr.period > 0 ? 100.0 * oNs / oN / pr.period : 0.0,
-                Vulkan.getSwapChainImages().size(), direct ? "direct" : "copy") + " | " + latencyText());
+                Vulkan.getSwapChainImages().size(), direct ? "direct" : "copy") + " | " + latencyText()
+                + " | frame warp " + (warpEnabled() ? "on, real frames turned=" + latched : "off"));
+        latched = 0;
         captureNs = 0;
         captureN = 0;
     }
@@ -265,6 +283,7 @@ public final class FrameGen {
     public static void invalidate() {
         prevValid = false;
         pending = false;
+        warpPending = false;
     }
 
     // ------------------------------------------------------------------ captures (inside the real frame)
@@ -348,6 +367,9 @@ public final class FrameGen {
      * point B (the HUD hidden with F1) the end of the frame stands in for it.
      */
     public static void captureFinal(VkCommandBuffer cb, int imageIndex) {
+        // The frame in between was not made while this frame was recorded: last chance, before this one
+        // is submitted (it must reach the presenter first).
+        if (warpPending) makeWarp();
         if (!capturedWorld || !active()) return;
         int f = Drawer.getCurrentFrame();
         if (f >= MAX_FRAMES) return;
@@ -390,11 +412,13 @@ public final class FrameGen {
             vkCmdPushConstants(cb, reducePipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
             vkCmdDispatch(cb, 1, 1, 1);
 
-            VkImageMemoryBarrier.Buffer post = VkImageMemoryBarrier.callocStack(1, stack);
-            barrier(post.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_SHADER_READ_BIT, 0);
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                    0, null, null, post);
+            if (!latch(stack, cb, f, color, colorView)) {
+                VkImageMemoryBarrier.Buffer post = VkImageMemoryBarrier.callocStack(1, stack);
+                barrier(post.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_SHADER_READ_BIT, 0);
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        0, null, null, post);
+            }
         }
         stamp(cb, 2, false);
         capturedFinal = true;
@@ -425,9 +449,163 @@ public final class FrameGen {
         }
     }
 
+    // ------------------------------------------------------------------ frame warp (newest input)
+
+    /** Before the frame in between is due, the time its reprojection needs (input read to on screen). */
+    private static final long WARP_LEAD_NS = 3_000_000L;
+    /** Below this a frame is not turned (degrees). */
+    private static final double WARP_MIN_DEG = 0.01;
+    /** Position is extrapolated at most this far past the last real camera. */
+    private static final long EXTRAPOLATE_MAX_NS = 50_000_000L;
+
+    /** The frame in between is owed and not made yet: made by tick() when it is due. */
+    private static boolean warpPending;
+    /** The real frame it follows (number of its marker), and the last real frame known finished. */
+    private static long warpSeqA, realSubmitted;
+    private static volatile long realDoneSeq, realDoneTime;
+    private static final Camera target = new Camera();
+    private static final long[] latchSets = new long[MAX_FRAMES];
+
+    public static boolean warpEnabled() {
+        return VulkanModConfig.FRAME_WARP.value;
+    }
+
+    /**
+     * Called often on the client thread while a real frame is recorded (draw calls). When the frame in
+     * between is almost due, reads the input and makes it then, so that it shows the newest camera.
+     */
+    public static void tick() {
+        if (!warpPending || realDoneSeq < warpSeqA) return;
+        Presenter pr = presenterThread;
+        long period = pr != null ? pr.period : 16_666_666L;
+        if (System.nanoTime() < realDoneTime + period / 2 - WARP_LEAD_NS) return;
+        makeWarp();
+    }
+
+    /** The frame in between: the last real frame reprojected to the camera of the newest input. */
+    private static void makeWarp() {
+        warpPending = false;
+        if (!active() || !prev.valid || !cur.valid) return;
+        org.lwjgl.opengl.Display.pollInputLate();
+        long now = System.nanoTime();
+        newestCamera(now);
+        try {
+            generate(prev, target, 1.0, now);
+        } catch (RuntimeException e) {
+            failed = true;
+            Initializer.LOGGER.error("[FrameGen] disabled after an error", e);
+        }
+    }
+
+    /**
+     * {@link #target} = the camera of the real frame being recorded, turned by the mouse movement read
+     * since (the same arithmetic Minecraft applies at the start of the next frame) and moved by its
+     * velocity for the time elapsed. Returns the turn in degrees (yaw, pitch).
+     */
+    private static double[] newestCamera(long now) {
+        target.copy(cur);
+        double[] d = lookDelta();
+        if (d[0] != 0 || d[1] != 0) {
+            double p = cur.pitch;
+            double pNew = Math.max(-90.0, Math.min(90.0, p + d[1]));
+            // view = Rx(pitch)·Ry(yaw + 180)·…: turn about the world's vertical, then set the new pitch.
+            Matrix4d turn = new Matrix4d().rotateX(Math.toRadians(pNew)).rotateY(Math.toRadians(d[0]))
+                    .rotateX(Math.toRadians(-p));
+            target.view.set(turn.mul(cur.view, new Matrix4d()));
+            d[1] = pNew - p;
+        }
+        if (prev.valid && cur.time > prev.time) {
+            double k = (double) Math.min(now - cur.time, EXTRAPOLATE_MAX_NS) / (cur.time - prev.time);
+            target.x = cur.x + (cur.x - prev.x) * k;
+            target.y = cur.y + (cur.y - prev.y) * k;
+            target.z = cur.z + (cur.z - prev.z) * k;
+        }
+        target.inputTime = now;
+        return d;
+    }
+
+    /** Mouse movement not yet applied by Minecraft, as (yaw, pitch) degrees (GameRenderer's arithmetic). */
+    private static double[] lookDelta() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc == null || !mc.focused || mc.options.smoothCameraEnabled || mc.options.perspective != 0
+                || !org.lwjgl.input.Mouse.isGrabbed()) return new double[2];
+        float f = mc.options.sensitivity * 0.6f + 0.2f;
+        float f1 = f * f * f * 8.0f;
+        int invert = mc.options.invertYMouse ? -1 : 1;
+        double yaw = org.lwjgl.input.Mouse.peekDX() * f1 * 0.15;
+        double pitch = -org.lwjgl.input.Mouse.peekDY() * f1 * invert * 0.15;
+        return new double[] { yaw, pitch };
+    }
+
+    /**
+     * Late latch: right before the real frame's commands end, turns the finished frame to the newest
+     * input, in place. Returns false when nothing was recorded (the caller restores the present layout).
+     */
+    private static boolean latch(MemoryStack stack, VkCommandBuffer cb, int f, long color, long colorView) {
+        if (!warpEnabled() || !cur.valid || pipeline == null) return false;
+        org.lwjgl.opengl.Display.pollInputLate();
+        long now = System.nanoTime();
+        double[] d = newestCamera(now);
+        double moved = Math.abs(target.x - cur.x) + Math.abs(target.y - cur.y) + Math.abs(target.z - cur.z);
+        if (Math.abs(d[0]) < WARP_MIN_DEG && Math.abs(d[1]) < WARP_MIN_DEG && moved < 1.0e-3) return false;
+        frameInputTime = now;
+
+        computeWriteToRead(stack, cb);           // the tile minima of the reduce pass
+        writeDescriptors(stack, latchSets[f], direct ? colorView : outView);
+        VkImageMemoryBarrier.Buffer pre = VkImageMemoryBarrier.callocStack(1, stack);
+        if (direct) {
+            barrier(pre.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        } else {
+            barrier(pre.get(0), outImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, null, null, pre);
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipeline());
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipelineLayout(),
+                0, stack.longs(latchSets[f]), null);
+        ByteBuffer pc = stack.calloc(112);
+        if (!putLineConstants(forwardMatrix(cur, target, 1.0), pc)) {
+            pc.putFloat(0, 1f).putFloat(20, 1f).putFloat(40, 1f).putFloat(92, 1f);
+        }
+        pc.putInt(96, width).putInt(100, height);
+        pc.putInt(104, shaderFlags() & ~F_TINT).putInt(108, ITERATIONS);
+        vkCmdPushConstants(cb, pipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+        vkCmdDispatch(cb, (width + 7) / 8, (height + 7) / 8, 1);
+
+        if (direct) {
+            VkImageMemoryBarrier.Buffer post = VkImageMemoryBarrier.callocStack(1, stack);
+            barrier(post.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_SHADER_WRITE_BIT, 0);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    0, null, null, post);
+        } else {
+            VkImageMemoryBarrier.Buffer mid = VkImageMemoryBarrier.callocStack(2, stack);
+            barrier(mid.get(0), outImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            barrier(mid.get(1), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, null, null, mid);
+            copy(stack, cb, outImage, color, VK_IMAGE_ASPECT_COLOR_BIT);
+            VkImageMemoryBarrier.Buffer post = VkImageMemoryBarrier.callocStack(1, stack);
+            barrier(post.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    0, null, null, post);
+        }
+        latched++;
+        return true;
+    }
+
+    private static int latched;
+
     // ------------------------------------------------------------------ the generated frame
 
-    private static void generate() {
+    /** Reprojects the last real frame (camera from) to camera to (alpha of the way) and queues it. */
+    private static void generate(Camera from, Camera to, double alpha, long pose) {
         if (!ready || failed) return;
         VkDevice device = Vulkan.getDevice();
         int s = slot;
@@ -489,7 +667,7 @@ public final class FrameGen {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipelineLayout(),
                     0, stack.longs(sets[s]), null);
             ByteBuffer pc = stack.calloc(112);
-            if (!putLineConstants(forwardMatrix(), pc)) {
+            if (!putLineConstants(forwardMatrix(from, to, alpha), pc)) {
                 // Degenerate camera: show the last real frame unchanged.
                 pc.putFloat(0, 1f).putFloat(20, 1f).putFloat(40, 1f).putFloat(92, 1f);
             }
@@ -548,7 +726,6 @@ public final class FrameGen {
             }
 
             slotBusy.set(s, 1);
-            long pose = prev.inputTime != 0 && cur.inputTime != 0 ? (prev.inputTime + cur.inputTime) / 2 : 0L;
             enqueue(new Presentation(true, s, -1, image, Vulkan.getSwapChain(), doneSem[s], 0L, true, pose));
         }
         slot = (s + 1) % SLOTS;
@@ -591,23 +768,22 @@ public final class FrameGen {
      *
      * <p>Each camera maps base-relative coordinates to eye space (view) and then to clip (proj). With
      * D = V_A · T(base_B − base_A) · V_B⁻¹ the motion of the eye from A to B in A's eye space, the
-     * generated eye is half of it: rotation by slerp, translation by half. The projection is
-     * interpolated too (the FOV changes while sprinting). Depth uses the same GL→Vulkan remap
+     * generated eye is the fraction alpha of it: rotation by slerp, translation scaled. The projection
+     * is interpolated too (the FOV changes while sprinting). Depth uses the same GL→Vulkan remap
      * (z' = (z + w) / 2) as the renderer.
      */
-    private static Matrix4d forwardMatrix() {
-        Camera a = prev, b = cur;
+    private static Matrix4d forwardMatrix(Camera a, Camera b, double alpha) {
         Matrix4d viewBInv = new Matrix4d(b.view).invert();
         Matrix4d d = new Matrix4d(a.view)
                 .translate(b.x - a.x, b.y - a.y, b.z - a.z)
                 .mul(viewBInv);
 
         Quaterniond q = new Quaterniond().setFromUnnormalized(d.get3x3(new Matrix3d()));
-        Quaterniond qh = new Quaterniond().slerp(q, 0.5);
-        Vector3d t = d.getTranslation(new Vector3d()).mul(0.5);
+        Quaterniond qh = new Quaterniond().slerp(q, alpha);
+        Vector3d t = d.getTranslation(new Vector3d()).mul(alpha);
         Matrix4d half = new Matrix4d().translation(t).rotate(qh);
 
-        Matrix4d projG = new Matrix4d(a.proj).lerp(b.proj, 0.5);
+        Matrix4d projG = new Matrix4d(a.proj).lerp(b.proj, alpha);
         // column-major: z' = 0.5 z + 0.5 w
         Matrix4d remap = new Matrix4d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.5, 0, 0, 0, 0.5, 1);
         Matrix4d remapInv = new Matrix4d(remap).invert();
@@ -629,6 +805,8 @@ public final class FrameGen {
         final boolean generated, present;
         final int slot, frameSlot, image;
         final long swapchain, semaphore, marker, poseTime;
+        /** Real frames with a marker: their number, published by the presenter once they finished. */
+        long seq;
 
         Presentation(boolean generated, int slot, int frameSlot, int image, long swapchain, long semaphore, long marker,
                      boolean present, long poseTime) {
@@ -674,7 +852,9 @@ public final class FrameGen {
         }
         if (!fg && marker == null) return false;
         if (fg && frameSlot < MAX_FRAMES) presentPending.set(frameSlot, 1);
-        enqueue(new Presentation(false, -1, frameSlot, image, swapchain, semaphore, marker != null ? marker : 0L, fg, frameInputTime));
+        Presentation p = new Presentation(false, -1, frameSlot, image, swapchain, semaphore, marker != null ? marker : 0L, fg, frameInputTime);
+        if (marker != null) p.seq = ++realSubmitted;
+        enqueue(p);
         return fg;
     }
 
@@ -774,6 +954,8 @@ public final class FrameGen {
                 period = sorted[n / 2];
             }
             lastRealDone = done;
+            realDoneTime = done;
+            if (p.seq != 0) realDoneSeq = p.seq;
             vkResetFences(device, p.marker);
             freeMarkers.add(p.marker);
         }
@@ -981,8 +1163,9 @@ public final class FrameGen {
                         new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                         new ComputePipeline.DescriptorBinding(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                }, 112, SLOTS);
+                }, 112, SLOTS + MAX_FRAMES);
         for (int i = 0; i < SLOTS; i++) sets[i] = pipeline.allocateDescriptorSet();
+        for (int i = 0; i < MAX_FRAMES; i++) latchSets[i] = pipeline.allocateDescriptorSet();
 
         if (syncCreated) return;
         syncCreated = true;

@@ -373,6 +373,7 @@ public class Drawer {
      * Like VulkanMod-dev's buildDrawBatchesDirect: buffer already in GPU memory.
      */
     public void drawPersistent(VertexBuffer persistentVB, int vertexCount, int drawMode, VertexFormat vertexFormat) {
+        net.vulkanmod.vulkan.framegen.FrameGen.tick();
         assertCommandBufferState();
         if (vertexCount <= 0) return;
         flushTerrainBatch();
@@ -418,6 +419,7 @@ public class Drawer {
     }
 
     public void draw(ByteBuffer buffer, int drawMode, VertexFormat vertexFormat, int vertexCount) {
+        net.vulkanmod.vulkan.framegen.FrameGen.tick();
         assertCommandBufferState();
 
         if (!(vertexCount > 0)) return;
@@ -498,6 +500,7 @@ public class Drawer {
     }
 
     public void draw(VertexBuffer vertexBuffer, IndexBuffer indexBuffer, int indexCount, int drawMode) {
+        net.vulkanmod.vulkan.framegen.FrameGen.tick();
         assertCommandBufferState();
 
         if (!(indexCount > 0)) return;
@@ -1047,6 +1050,7 @@ public class Drawer {
      */
     public void drawChunkBatched(ChunkArena.Slot slot, int vertexCount, VertexFormat vertexFormat,
                                  float offsetX, float offsetY, float offsetZ) {
+        net.vulkanmod.vulkan.framegen.FrameGen.tick();
         assertCommandBufferState();
         if (vertexCount <= 0) return;
 
@@ -1069,6 +1073,7 @@ public class Drawer {
      * pass, where the offset rides in the push constant instead of the instance binding.
      */
     public void drawChunkFromArena(ChunkArena.Slot slot, int vertexCount) {
+        net.vulkanmod.vulkan.framegen.FrameGen.tick();
         assertCommandBufferState();
         if (vertexCount <= 0) return;
         flushTerrainBatch();
@@ -1372,6 +1377,7 @@ public class Drawer {
     }
 
     public void drawIndexed(VertexBuffer vertexBuffer, IndexBuffer indexBuffer, int indexCount) {
+        net.vulkanmod.vulkan.framegen.FrameGen.tick();
         flushTerrainBatch();
         try (MemoryStack stack = stackPush()) {
             VkCommandBuffer commandBuffer = commandBuffers.get(imageIndex);

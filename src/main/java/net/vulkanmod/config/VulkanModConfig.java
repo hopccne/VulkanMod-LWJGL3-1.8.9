@@ -113,6 +113,11 @@ public final class VulkanModConfig {
             "lateInput", "Late Input Sampling",
             "Reads mouse and keyboard again right after waiting for the GPU, so each frame starts from the newest input (less input lag)", true);
 
+    public static final Option FRAME_WARP = add(Option.Category.PERFORMANCE,
+            "frameWarp", "Frame Warp",
+            "Every frame shown is turned to the newest mouse input right before it goes out (like Reflex 2 Frame Warp): looking around responds at the display rate instead of the real frame rate", true)
+            .requires(FRAME_GEN);
+
     public static final Option FRAME_GEN_TINT = add(Option.Category.PERFORMANCE,
             "frameGenTint", "Frame Gen Debug Tint",
             "Tints the generated frames so you can tell them apart from the real ones", false)
