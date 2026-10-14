@@ -1,0 +1,104 @@
+#version 450
+
+// MGL-EPT preparation (Theorem 2.1, MGL.md): once per real frame, one workgroup per 8x8 block.
+//
+// Five depth samples per block: the corners (0,0), (7,0), (0,7), (7,7) and the centre sample (3,3). The
+// normalized depth of a 3D plane is affine in screen space, so on a plane the diagonal torsion
+// |(d00 + d77) − (d07 + d70)| and the centre residual vanish; then the plane is given in closed form by the
+// corners and [mT, MT] by the samples. The same five samples decide whether the block holds interface
+// (F differs from A, the world before the hand); only those blocks classify their 64 pixels into the
+// overlay image (classes as before: 64 inverted, 128 multiplicative, 255 screen attached).
+//
+// Outputs per block:
+//   blockPlane = (depth at the block centre, gx, gy per pixel, 1 if planar)
+//   blockBound = (mT, MT, 1 if interface, torsion)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D finalColor;   // F: the finished image (swapchain, its own format)
+layout(binding = 1) uniform sampler2D worldColor;   // A: the world before the hand (bitwise copy)
+layout(binding = 2) uniform sampler2D worldDepth;   // A depth
+layout(binding = 3, rgba8) uniform writeonly image2D overlay;
+layout(binding = 4, rgba32f) uniform writeonly image2D blockPlane;
+layout(binding = 5, rgba32f) uniform writeonly image2D blockBound;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 size;
+    int flags;          // 1 = A is a bitwise copy of a BGRA swapchain (read swizzled)
+} pc;
+
+const float TORSION_TOL = 2.0e-6;
+const float CENTRE_TOL = 2.0e-6;
+
+shared float sd[5];
+shared uint sUi;
+
+bool differs(ivec2 p) {
+    vec4 fin = texelFetch(finalColor, p, 0);
+    vec4 a = texelFetch(worldColor, p, 0);
+    if ((pc.flags & 1) != 0) a = a.bgra;
+    return any(greaterThan(abs(fin.rgb - a.rgb), vec3(1.5 / 255.0)));
+}
+
+void main() {
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    uint li = gl_LocalInvocationIndex;
+    ivec2 block = ivec2(gl_WorkGroupID.xy);
+    ivec2 p = block * 8 + lid;
+    ivec2 pc0 = clamp(p, ivec2(0), pc.size - 1);
+
+    int sid = -1;
+    if (lid == ivec2(0, 0)) sid = 0;
+    else if (lid == ivec2(7, 0)) sid = 1;
+    else if (lid == ivec2(0, 7)) sid = 2;
+    else if (lid == ivec2(7, 7)) sid = 3;
+    else if (lid == ivec2(3, 3)) sid = 4;
+    if (li == 0u) sUi = 0u;
+    barrier();
+    if (sid >= 0) {
+        sd[sid] = texelFetch(worldDepth, pc0, 0).r;
+        if (differs(pc0)) atomicOr(sUi, 1u);
+    }
+    barrier();
+
+    if (li == 0u) {
+        float d00 = sd[0], d70 = sd[1], d07 = sd[2], d77 = sd[3], dc = sd[4];
+        float torsion = abs((d00 + d77) - (d07 + d70));
+        float gx = ((d70 - d00) + (d77 - d07)) / 14.0;
+        float gy = ((d07 - d00) + (d77 - d70)) / 14.0;
+        float centre = 0.25 * (d00 + d70 + d07 + d77);          // the plane at the block centre (4, 4)
+        float rc = abs(dc - (centre - 0.5 * (gx + gy)));         // the sample (3, 3) is half a pixel off
+        bool planar = torsion <= TORSION_TOL && rc <= CENTRE_TOL;
+        float mT = min(min(min(d00, d70), min(d07, d77)), dc);
+        float MT = max(max(max(d00, d70), max(d07, d77)), dc);
+        imageStore(blockPlane, block, vec4(centre, gx, gy, planar ? 1.0 : 0.0));
+        imageStore(blockBound, block, vec4(mT, MT, sUi != 0u ? 1.0 : 0.0, torsion));
+    }
+
+    // Interface blocks only: classify the 64 pixels for the generated frames.
+    if (sUi == 0u || any(greaterThanEqual(p, pc.size))) return;
+    bool swz = (pc.flags & 1) != 0;
+    vec4 fin = texelFetch(finalColor, p, 0);
+    vec4 a = texelFetch(worldColor, p, 0);
+    if (swz) a = a.bgra;
+    bool gui = any(greaterThan(abs(fin.rgb - a.rgb), vec3(1.5 / 255.0)));
+    bool inverted = gui && all(lessThan(abs(fin.rgb - (1.0 - a.rgb)), vec3(2.0 / 255.0)));
+    bool multiplied = false;
+    vec3 factor = vec3(1.0);
+    if (gui && !inverted && all(greaterThan(a.rgb, vec3(6.0 / 255.0)))) {
+        // Division free: F_c·A_Σ against A_c·F_Σ (collinear colours) and F_Σ against A_Σ.
+        float aS = a.r + a.g + a.b, fS = fin.r + fin.g + fin.b;
+        float aMin = min(a.r, min(a.g, a.b));
+        float tolS = (0.03 * aMin + 2.0 / 255.0) * aS;
+        multiplied = all(lessThan(abs(fin.rgb * aS - a.rgb * fS), vec3(tolS)))
+                && fS * aMin <= (1.03 * aMin + 2.0 / 255.0) * aS;
+        factor = min(fin.rgb / max(a.rgb, vec3(1.0e-6)), vec3(1.0));
+    }
+    vec4 o;
+    vec3 finOut = swz ? fin.bgr : fin.rgb;
+    if (gui && !inverted && !multiplied) o = vec4(finOut, 1.0);
+    else if (inverted) o = vec4(0.0, 0.0, 0.0, 64.0 / 255.0);
+    else if (multiplied) o = vec4(swz ? factor.bgr : factor, 128.0 / 255.0);
+    else o = vec4(0.0);
+    imageStore(overlay, p, o);
+}

@@ -74,6 +74,8 @@ public final class FrameGen {
     private static final int SLOTS = 3 * (MAX_MULTIPLIER - 1);
     /** ainv rows (48), c (16), size (8), flags and iterations (8). */
     private static final int PUSH_SIZE = 80;
+    /** forward matrix (64), size (8), tiles (8), pass (4), padded. */
+    private static final int FORWARD_PUSH_SIZE = 96;
     private static final int ITERATIONS = 8;
     private static final int MAX_FRAMES = 8;
     private static final int MARKERS = 6;
@@ -89,16 +91,19 @@ public final class FrameGen {
     private static long depthImage, depthMem, depthView;
     private static long overlayImage, overlayMem, overlayView;
     private static long outImage, outMem, outView;
-    private static long tileImage, tileMem, tileView, minImage, minMem, minView;
+    /** MGL-EPT: per 8x8 block (mT, MT, interface, torsion); per destination block the arrival bound and winner. */
+    private static long boundImage, boundMem, boundView, arrMinImage, arrMinMem, arrMinView, arrIdImage, arrIdMem, arrIdView;
+    private static boolean arrInit;
     /** Per 8x8 tile of the last real frame's depth: least squares plane and residual (MGL-Fast regime 0). */
     private static long planeImage, planeMem, planeView;
     private static int tilesX, tilesY;
     /** Capture images are in SHADER_READ_ONLY_OPTIMAL, overlay/tile/min in GENERAL, once written. */
     private static boolean capInit, minInit;
     private static long linearSampler, nearestSampler;
-    private static ComputePipeline pipeline, resolvePipeline, reducePipeline;
+    private static ComputePipeline pipeline, prepPipeline, forwardPipeline;
+    private static long forwardSet;
     private static final long[] sets = new long[SLOTS];
-    private static final long[] resolveSets = new long[MAX_FRAMES], reduceSets = new long[MAX_FRAMES];
+    private static final long[] prepSets = new long[MAX_FRAMES];
     private static final VkCommandBuffer[] cmds = new VkCommandBuffer[SLOTS];
     private static final long[] acquireSem = new long[SLOTS], doneSem = new long[SLOTS], fences = new long[SLOTS];
     private static final AtomicIntegerArray slotBusy = new AtomicIntegerArray(SLOTS);
@@ -395,7 +400,7 @@ public final class FrameGen {
         long color = Vulkan.getSwapChainImages().get(imageIndex);
         long colorView = Vulkan.getSwapChainImageViews().get(imageIndex);
         try (MemoryStack stack = stackPush()) {
-            long[] outs = { overlayImage, tileImage, minImage, planeImage };
+            long[] outs = { overlayImage, boundImage, planeImage };
             VkImageMemoryBarrier.Buffer pre = VkImageMemoryBarrier.callocStack(1 + outs.length, stack);
             barrier(pre.get(0), color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -408,22 +413,16 @@ public final class FrameGen {
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, null, null, pre);
             minInit = true;
 
-            writeResolveDescriptors(stack, f, colorView);
+            // MGL-EPT preparation: the 5 point stencil per 8x8 block (plane, bounds, interface flag) and the
+            // overlay classes of the interface blocks only.
+            writePrepDescriptors(stack, f, colorView);
             ByteBuffer pc = stack.calloc(16);
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipeline.getPipeline());
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipeline.getPipelineLayout(),
-                    0, stack.longs(resolveSets[f]), null);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prepPipeline.getPipeline());
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prepPipeline.getPipelineLayout(),
+                    0, stack.longs(prepSets[f]), null);
             pc.putInt(0, width).putInt(4, height).putInt(8, isBgra() ? 1 : 0);
-            vkCmdPushConstants(cb, resolvePipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+            vkCmdPushConstants(cb, prepPipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
             vkCmdDispatch(cb, tilesX, tilesY, 1);
-            computeWriteToRead(stack, cb);
-
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, reducePipeline.getPipeline());
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, reducePipeline.getPipelineLayout(),
-                    0, stack.longs(reduceSets[f]), null);
-            pc.putInt(0, tilesX).putInt(4, tilesY).putInt(8, 1);
-            vkCmdPushConstants(cb, reducePipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-            vkCmdDispatch(cb, 1, 1, 1);
 
             if (!latch(stack, cb, f, color, colorView)) {
                 VkImageMemoryBarrier.Buffer post = VkImageMemoryBarrier.callocStack(1, stack);
@@ -553,7 +552,8 @@ public final class FrameGen {
         if (Math.abs(d[0]) < WARP_MIN_DEG && Math.abs(d[1]) < WARP_MIN_DEG && moved < 1.0e-3) return false;
         frameInputTime = now;
 
-        computeWriteToRead(stack, cb);           // the tile minima of the reduce pass
+        computeWriteToRead(stack, cb);           // the block descriptors of the preparation
+        recordForward(stack, cb, forwardMatrix(cur, target, 1.0));
         writeDescriptors(stack, latchSets[f], direct ? colorView : outView);
         VkImageMemoryBarrier.Buffer pre = VkImageMemoryBarrier.callocStack(1, stack);
         if (direct) {
@@ -665,6 +665,9 @@ public final class FrameGen {
                     VK_IMAGE_LAYOUT_GENERAL, direct ? 0 : VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, mem, null, toGeneral);
+
+            // MGL-EPT dual transport: the real frame's blocks projected forward to this camera.
+            recordForward(stack, cmd, forwardMatrix(from, to, alpha));
 
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipeline());
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getPipelineLayout(),
@@ -1155,6 +1158,7 @@ public final class FrameGen {
             }
             direct = wantDirect;
             if (pipeline == null) createPipelineAndSync();
+            writeForwardDescriptors();
             ready = true;
             prevValid = false;
             Initializer.LOGGER.info("[FrameGen] ready at {}x{}, {} swapchain images, {}", width, height,
@@ -1191,12 +1195,15 @@ public final class FrameGen {
         overlayImage = r[0]; overlayMem = r[1]; overlayView = r[2];
         r = newImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
         outImage = r[0]; outMem = r[1]; outView = r[2];
-        tilesX = (width + 7) / 8;       // = the resolve pass's workgroups
+        tilesX = (width + 7) / 8;       // = the preparation's workgroups (8x8 blocks)
         tilesY = (height + 7) / 8;
-        r = newImage(tilesX, tilesY, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-        tileImage = r[0]; tileMem = r[1]; tileView = r[2];
-        r = newImage(1, 1, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-        minImage = r[0]; minMem = r[1]; minView = r[2];
+        r = newImage(tilesX, tilesY, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        boundImage = r[0]; boundMem = r[1]; boundView = r[2];
+        r = newImage(tilesX, tilesY, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        arrMinImage = r[0]; arrMinMem = r[1]; arrMinView = r[2];
+        r = newImage(tilesX, tilesY, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        arrIdImage = r[0]; arrIdMem = r[1]; arrIdView = r[2];
+        arrInit = false;
         r = newImage(tilesX, tilesY, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
         planeImage = r[0]; planeMem = r[1]; planeView = r[2];
         capInit = false;
@@ -1215,11 +1222,12 @@ public final class FrameGen {
     private static void destroyImages() {
         VkDevice device = Vulkan.getDevice();
         waitIdle();
-        for (long v : new long[] { worldView, depthView, overlayView, outView, tileView, minView, planeView }) {
+        for (long v : new long[] { worldView, depthView, overlayView, outView, boundView, arrMinView, arrIdView, planeView }) {
             vkDestroyImageView(device, v, null);
         }
         long[][] im = { { worldImage, worldMem }, { depthImage, depthMem }, 
-                { overlayImage, overlayMem }, { outImage, outMem }, { tileImage, tileMem }, { minImage, minMem }, { planeImage, planeMem } };
+                { overlayImage, overlayMem }, { outImage, outMem }, { boundImage, boundMem }, { arrMinImage, arrMinMem }, { arrIdImage, arrIdMem },
+                { planeImage, planeMem } };
         for (long[] x : im) MemoryManager.freeImage(x[0], x[1]);
         ready = false;
     }
@@ -1235,7 +1243,8 @@ public final class FrameGen {
                         new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                         new ComputePipeline.DescriptorBinding(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                        new ComputePipeline.DescriptorBinding(8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                        new ComputePipeline.DescriptorBinding(8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                        new ComputePipeline.DescriptorBinding(9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 }, PUSH_SIZE, SLOTS + MAX_FRAMES);
         for (int i = 0; i < SLOTS; i++) sets[i] = pipeline.allocateDescriptorSet();
         for (int i = 0; i < MAX_FRAMES; i++) latchSets[i] = pipeline.allocateDescriptorSet();
@@ -1243,23 +1252,23 @@ public final class FrameGen {
         if (syncCreated) return;
         syncCreated = true;
 
-        reducePipeline = new ComputePipeline("core/framegen_reduce.comp",
+        forwardPipeline = new ComputePipeline("core/framegen_forward.comp",
                 new ComputePipeline.DescriptorBinding[] {
-                        new ComputePipeline.DescriptorBinding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                        new ComputePipeline.DescriptorBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                }, 16, MAX_FRAMES);
-        for (int i = 0; i < MAX_FRAMES; i++) reduceSets[i] = reducePipeline.allocateDescriptorSet();
-        resolvePipeline = new ComputePipeline("core/framegen_resolve.comp",
+                        new ComputePipeline.DescriptorBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                        new ComputePipeline.DescriptorBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                        new ComputePipeline.DescriptorBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                }, FORWARD_PUSH_SIZE, 1);
+        forwardSet = forwardPipeline.allocateDescriptorSet();
+        prepPipeline = new ComputePipeline("core/framegen_prep.comp",
                 new ComputePipeline.DescriptorBinding[] {
                         new ComputePipeline.DescriptorBinding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                         new ComputePipeline.DescriptorBinding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                        new ComputePipeline.DescriptorBinding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                        new ComputePipeline.DescriptorBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                         new ComputePipeline.DescriptorBinding(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-                        new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-                        new ComputePipeline.DescriptorBinding(6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        new ComputePipeline.DescriptorBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 }, 16, MAX_FRAMES);
-        for (int i = 0; i < MAX_FRAMES; i++) resolveSets[i] = resolvePipeline.allocateDescriptorSet();
+        for (int i = 0; i < MAX_FRAMES; i++) prepSets[i] = prepPipeline.allocateDescriptorSet();
 
         linearSampler = sampler(VK_FILTER_LINEAR);
         nearestSampler = sampler(VK_FILTER_NEAREST);
@@ -1324,55 +1333,110 @@ public final class FrameGen {
     }
 
     private static void writeDescriptors(MemoryStack stack, long set, long target) {
-        long[] views = { worldView, depthView, worldView, overlayView, tileView, minView, planeView };
-        int[] bindings = { 0, 1, 2, 3, 6, 7, 8 };
+        // 2 (the world's colour source) = A, like 0; 6 the block planes, 7 the block bounds.
+        long[] views = { worldView, depthView, worldView, overlayView, planeView, boundView };
+        int[] bindings = { 0, 1, 2, 3, 6, 7 };
         int[] layouts = { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                VK_IMAGE_LAYOUT_GENERAL };
-        long[] samplers = { linearSampler, nearestSampler, linearSampler, nearestSampler, nearestSampler, nearestSampler,
-                nearestSampler };
-        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(views.length + 1, stack);
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL };
+        long[] samplers = { linearSampler, nearestSampler, linearSampler, nearestSampler, nearestSampler, nearestSampler };
+        long[] storage = { target, arrMinView, arrIdView };
+        int[] storageBindings = { 5, 8, 9 };
+        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(views.length + storage.length, stack);
         for (int i = 0; i < views.length; i++) {
             VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
             info.imageLayout(layouts[i]).imageView(views[i]).sampler(samplers[i]);
             w.get(i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(set).dstBinding(bindings[i])
                     .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1).pImageInfo(info);
         }
-        VkDescriptorImageInfo.Buffer out = VkDescriptorImageInfo.callocStack(1, stack);
-        out.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(target);
-        w.get(views.length).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(set).dstBinding(5)
-                .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(out);
+        for (int i = 0; i < storage.length; i++) {
+            VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
+            info.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(storage[i]);
+            w.get(views.length + i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(set).dstBinding(storageBindings[i])
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(info);
+        }
         vkUpdateDescriptorSets(Vulkan.getDevice(), w, null);
     }
 
-    /** Per frame index: the finished image changes every frame. Also the tile minima -> frame minimum set. */
-    private static void writeResolveDescriptors(MemoryStack stack, int f, long finView) {
-        // hudColor = A and handDepth = A's depth: the resolve pass sees no separate hand (the hand differs from
-        // A and is copied like the GUI), and the world under a multiplicative overlay is F / A.
-        long[] views = { finView, worldView, depthView, depthView };
-        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(9, stack);
-        for (int i = 0; i < 4; i++) {
+    /** Per frame index: the finished image changes every frame. */
+    private static void writePrepDescriptors(MemoryStack stack, int f, long finView) {
+        long[] views = { finView, worldView, depthView };
+        long[] outViews = { overlayView, planeView, boundView };
+        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(6, stack);
+        for (int i = 0; i < 3; i++) {
             VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
             info.imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).imageView(views[i]).sampler(nearestSampler);
-            w.get(i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(resolveSets[f]).dstBinding(i)
+            w.get(i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(prepSets[f]).dstBinding(i)
                     .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1).pImageInfo(info);
         }
-        long[] outViews = { overlayView, tileView, planeView };
         for (int i = 0; i < 3; i++) {
             VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
             info.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(outViews[i]);
-            w.get(4 + i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(resolveSets[f]).dstBinding(4 + i)
+            w.get(3 + i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(prepSets[f]).dstBinding(3 + i)
                     .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(info);
         }
-        VkDescriptorImageInfo.Buffer in = VkDescriptorImageInfo.callocStack(1, stack);
-        in.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(tileView).sampler(nearestSampler);
-        w.get(7).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(reduceSets[f]).dstBinding(0)
-                .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1).pImageInfo(in);
-        VkDescriptorImageInfo.Buffer mo = VkDescriptorImageInfo.callocStack(1, stack);
-        mo.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(minView);
-        w.get(8).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(reduceSets[f]).dstBinding(1)
-                .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(mo);
         vkUpdateDescriptorSets(Vulkan.getDevice(), w, null);
+    }
+
+    /** The transport's images: fixed until the images are recreated (written then, with the device idle). */
+    private static void writeForwardDescriptors() {
+        try (MemoryStack stack = stackPush()) {
+            long[] views = { boundView, arrMinView, arrIdView };
+            VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.callocStack(3, stack);
+            for (int i = 0; i < 3; i++) {
+                VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
+                info.imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(views[i]);
+                w.get(i).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(forwardSet).dstBinding(i)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(info);
+            }
+            vkUpdateDescriptorSets(Vulkan.getDevice(), w, null);
+        }
+    }
+
+    /**
+     * MGL-EPT dual transport (Theorem 2.2): clears the arrival images and projects every block of the real
+     * frame forward with m (pass 0: arrival bound, pass 1: winner), ready for the generated frame's pass.
+     */
+    private static void recordForward(MemoryStack stack, VkCommandBuffer cb, Matrix4d m) {
+        VkImageMemoryBarrier.Buffer toClear = VkImageMemoryBarrier.callocStack(2, stack);
+        int old = arrInit ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier(toClear.get(0), arrMinImage, VK_IMAGE_ASPECT_COLOR_BIT, old, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        barrier(toClear.get(1), arrIdImage, VK_IMAGE_ASPECT_COLOR_BIT, old, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, null, null, toClear);
+        arrInit = true;
+        VkClearColorValue all = VkClearColorValue.callocStack(stack);
+        all.uint32(0, -1).uint32(1, -1).uint32(2, -1).uint32(3, -1);
+        VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.callocStack(1, stack);
+        range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
+        vkCmdClearColorImage(cb, arrMinImage, VK_IMAGE_LAYOUT_GENERAL, all, range);
+        vkCmdClearColorImage(cb, arrIdImage, VK_IMAGE_LAYOUT_GENERAL, all, range);
+        memoryBarrier(stack, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, forwardPipeline.getPipeline());
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, forwardPipeline.getPipelineLayout(),
+                0, stack.longs(forwardSet), null);
+        ByteBuffer pc = stack.calloc(FORWARD_PUSH_SIZE);
+        new Matrix4f(m).get(0, pc);
+        pc.putInt(64, width).putInt(68, height).putInt(72, tilesX).putInt(76, tilesY);
+        int groups = (tilesX * tilesY + 63) / 64;
+        for (int pass = 0; pass < 2; pass++) {
+            pc.putInt(80, pass);
+            vkCmdPushConstants(cb, forwardPipeline.getPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+            vkCmdDispatch(cb, groups, 1, 1);
+            memoryBarrier(stack, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+    }
+
+    private static void memoryBarrier(MemoryStack stack, VkCommandBuffer cb, int srcStage, int srcAccess, int dstAccess) {
+        VkMemoryBarrier.Buffer mb = VkMemoryBarrier.callocStack(1, stack);
+        mb.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+        mb.srcAccessMask(srcAccess);
+        mb.dstAccessMask(dstAccess);
+        vkCmdPipelineBarrier(cb, srcStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, mb, null, null);
     }
 
     // ------------------------------------------------------------------ helpers
