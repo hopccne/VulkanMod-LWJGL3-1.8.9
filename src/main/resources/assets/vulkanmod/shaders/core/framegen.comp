@@ -23,6 +23,17 @@
 // The search takes secant steps (also when the two points straddle the root) and, when the secant would
 // not improve, half a fixed-point step (Krasnoselskii–Mann).
 //
+// Blocks. A workgroup is an 8x8 block of output pixels. When the block's image in the source is a single
+// plane, every pixel's root is that plane's closed form, a linear-fractional function of y (the plane's
+// homography): it is solved at the 4 corners and the centre; if all five land on tiles coplanar with the
+// centre's and every tile the block's footprint touches is that plane, the 64 pixels use it with no search.
+// The occluder certificate is then made once for the block: for a fixed distance s along the lines, the
+// point r(y) − s·k̂(y) of every pixel lies in the box of the corners' points widened by s·max|k̂ − k̂_c| + 1 px
+// (r is projective in y), and its parameter is at most max d* − s/max κ (d* linear-fractional and κ convex
+// on the block: extremes at the corners). A tile of that box is safe if its minimum exceeds the bound, or
+// if it is the same plane and s·(1 − max σ)/max κ > E' (a plane does not occlude itself). 16 threads check
+// one step each and 16 the footprint. Anything that fails sends the block to the per-pixel path.
+//
 // Occluder certificate. A nearer surface reaching this pixel is a root at a smaller d. The line is walked
 // toward nearer depths in 8 px steps; on a step, every tile its box touches gives a lower bound of D,
 // the tile minimum or its plane minus E' (E plus half a pixel of slope, for the nearest-texel reads),
@@ -68,6 +79,17 @@ const float CONVERGED_PX = 0.05;   // stop iterating below this error
 const float ACCEPT_PX = 0.5;       // a root within half a pixel is the surface
 const int TILE = 8, STEP_PX = 8, MAX_STEPS = 16;
 const float NEWTON_PX = 1.5;    // regime 1 below this planar bound
+const int BLOCK = 8;             // = the workgroup: one block of output pixels
+
+// Block state (see the header).
+shared vec4 bSample[5];          // per sample: (p0.x, p0.y, kp.x, kp.y)
+shared ivec3 bTile[5];           // per sample: tile of its planar root, z = 1 when it has one
+shared vec4 bPlane;              // the centre's plane (d0, gx, gy, E)
+shared vec2 bCentre;             // its tile centre
+shared vec4 bRoot[4];            // corners: root point (xy) and unit line direction (zw)
+shared vec4 bBound;              // max d*, max kappa, max sigma, tolerance in depth for "same plane"
+shared float bSpread;            // max |k̂ − k̂_centre| over the corners
+shared uint bFail;
 
 vec2 toNdc(vec2 p) {
     // The viewport is flipped (y = height, height = -height), as in the rest of the renderer.
@@ -178,14 +200,173 @@ float nearerRoot(vec2 p0, vec2 kp, float kpx, float d) {
     return -1.0;
 }
 
+// Regime 0: the closed form on the plane of the tile the source point falls in, following the point from
+// the tile under the pixel, at most three tiles. Returns the planar bound in pixels (1e30 if none).
+float planarRoot(vec2 x, vec2 p0, vec2 kp, float kpx, out ivec2 tile, out float dp, out float slope) {
+    ivec2 tiles = textureSize(tilePlane, 0);
+    ivec2 t = tileOf(x);
+    dp = 1.0;
+    slope = 0.0;
+    tile = t;
+    for (int i = 0; i < 3 && tileInside(t, tiles); i++) {
+        vec4 pl = texelFetch(tilePlane, t, 0);
+        float s = dot(pl.yz, kp), den = 1.0 - s;
+        if (abs(den) < 0.1) break;                      // nearly tangent: no closed form
+        vec2 c = vec2(t * TILE) + 0.5 * float(TILE);
+        float r = (pl.x + dot(pl.yz, p0 - c)) / den;
+        ivec2 nt = tileOf(p0 + clamp(r, 0.0, 1.0) * kp);
+        if (nt == t && r >= 0.0 && r <= 1.0) {
+            dp = r;
+            slope = s;
+            tile = t;
+            return pl.w * kpx / abs(den);
+        }
+        t = nt;
+    }
+    return 1.0e30;
+}
+
+// Largest difference in depth between tile t's plane and the block's plane over the tile, plus its residual.
+float offPlane(ivec2 t) {
+    vec4 pl = texelFetch(tilePlane, t, 0);
+    vec2 c = vec2(t * TILE) + 0.5 * float(TILE);
+    float worst = 0.0;
+    for (int i = 0; i < 4; i++) {
+        vec2 q = c + 0.5 * float(TILE) * vec2((i & 1) == 0 ? -1.0 : 1.0, (i & 2) == 0 ? -1.0 : 1.0);
+        float mine = pl.x + dot(pl.yz, q - c);
+        float block = bPlane.x + dot(bPlane.yz, q - bCentre);
+        worst = max(worst, abs(mine - block));
+    }
+    return worst + pl.w;
+}
+
 void store(ivec2 px, vec4 c) {
     imageStore(outImage, px, encodeOut(c));
 }
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= pc.size.x || px.y >= pc.size.y) return;
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    uint li = gl_LocalInvocationIndex;
+    bool onScreen = all(lessThan(px, pc.size));
 
+    // The line of this pixel (every invocation computes it, also off screen, for the block phase).
+    vec2 x = vec2(min(px, pc.size - 1)) + 0.5;
+    vec3 g = vec3(dot(pc.ainv0.xyz, vec3(toNdc(x), 1.0)),
+                  dot(pc.ainv1.xyz, vec3(toNdc(x), 1.0)),
+                  dot(pc.ainv2.xyz, vec3(toNdc(x), 1.0)));
+    bool lineOk = abs(g.z) >= 1.0e-9;
+    vec2 xr = lineOk ? g.xy / g.z : vec2(0.0);
+    vec2 k = pc.c.z * xr - pc.c.xy;
+    vec2 p0 = toPixel(xr);
+    vec2 kp = vec2(k.x * 0.5 * float(pc.size.x), -k.y * 0.5 * float(pc.size.y));   // pixels per unit of depth
+    float kpx = length(kp);
+
+    // ---- block phase: samples at the corners and the centre
+    int sid = -1;
+    if (lid == ivec2(0, 0)) sid = 0;
+    else if (lid == ivec2(BLOCK - 1, 0)) sid = 1;
+    else if (lid == ivec2(0, BLOCK - 1)) sid = 2;
+    else if (lid == ivec2(BLOCK - 1, BLOCK - 1)) sid = 3;
+    else if (lid == ivec2(BLOCK / 2, BLOCK / 2)) sid = 4;
+    if (li == 0u) bFail = 0u;
+    if (sid >= 0) {
+        ivec2 t;
+        float dp, sl;
+        float bound = planarRoot(x, p0, kp, kpx, t, dp, sl);
+        bSample[sid] = vec4(p0, kp);
+        bTile[sid] = ivec3(t, bound < CONVERGED_PX && lineOk ? 1 : 0);
+    }
+    barrier();
+    if (li == 0u) {
+        ivec2 last = ivec2(gl_WorkGroupID.xy) * BLOCK + BLOCK - 1;
+        bool ok = all(lessThan(last, pc.size));         // whole blocks only
+        for (int i = 0; i < 5; i++) ok = ok && bTile[i].z == 1;
+        if (ok) {
+            ivec2 tc = bTile[4].xy;
+            bPlane = texelFetch(tilePlane, tc, 0);
+            bCentre = vec2(tc * TILE) + 0.5 * float(TILE);
+            vec2 kc = bSample[4].zw / max(length(bSample[4].zw), 1.0e-12);
+            float dmax = 0.0, kmax = 0.0, smax = -1.0e30, minDen = 1.0e30, spread = 0.0;
+            for (int i = 0; i < 5; i++) {
+                vec2 sp0 = bSample[i].xy, skp = bSample[i].zw;
+                float sg = dot(bPlane.yz, skp);
+                float ds = (bPlane.x + dot(bPlane.yz, sp0 - bCentre)) / (1.0 - sg);
+                dmax = max(dmax, ds);
+                kmax = max(kmax, length(skp));
+                smax = max(smax, sg);
+                minDen = min(minDen, 1.0 - sg);
+                if (i < 4) {
+                    vec2 kh = skp / max(length(skp), 1.0e-12);
+                    bRoot[i] = vec4(sp0 + ds * skp, kh);
+                    spread = max(spread, length(kh - kc));
+                }
+            }
+            ok = minDen >= 0.1 && kmax >= CONVERGED_PX;
+            bBound = vec4(dmax, kmax, smax, CONVERGED_PX * minDen / max(kmax, 1.0e-12));
+            bSpread = spread;
+        }
+        if (!ok) bFail = 1u;
+    }
+    barrier();
+    if (bFail == 0u) {
+        ivec2 tiles = textureSize(tilePlane, 0);
+        float tol = bBound.w;
+        if (li < 16u) {
+            // Footprint: the tiles under the box of the corners' roots (±1 px) are all the block's plane.
+            vec2 lo = min(min(bRoot[0].xy, bRoot[1].xy), min(bRoot[2].xy, bRoot[3].xy)) - 1.0;
+            vec2 hi = max(max(bRoot[0].xy, bRoot[1].xy), max(bRoot[2].xy, bRoot[3].xy)) + 1.0;
+            ivec2 tlo = tileOf(lo), thi = tileOf(hi);
+            if (any(greaterThan(thi - tlo, ivec2(3)))) {
+                atomicOr(bFail, 1u);
+            } else {
+                ivec2 t = tlo + ivec2(int(li) % 4, int(li) / 4);
+                if (all(lessThanEqual(t, thi)) && tileInside(t, tiles) && offPlane(t) > tol) atomicOr(bFail, 1u);
+            }
+        } else if (li < 16u + uint(MAX_STEPS)) {
+            // Certificate, one step per invocation.
+            int j = int(li) - 16;
+            float gmin = texelFetch(minDepth, ivec2(0), 0).r;
+            float sa = float(j * STEP_PX + 1), sb = float(j * STEP_PX + STEP_PX);
+            float dhi = bBound.x - sa / bBound.y;
+            if (dhi > gmin) {
+                float margin = sb * bSpread + 1.0;
+                if (margin > 8.0) {
+                    atomicOr(bFail, 1u);
+                } else {
+                    vec2 lo = vec2(1.0e30), hi = vec2(-1.0e30);
+                    for (int i = 0; i < 4; i++) {
+                        vec2 qa = bRoot[i].xy - sa * bRoot[i].zw, qb = bRoot[i].xy - sb * bRoot[i].zw;
+                        lo = min(lo, min(qa, qb));
+                        hi = max(hi, max(qa, qb));
+                    }
+                    lo -= margin;
+                    hi += margin;
+                    if (all(greaterThanEqual(hi, vec2(0.0))) && all(lessThan(lo, vec2(pc.size)))) {
+                        ivec2 tlo = max(tileOf(lo), ivec2(0)), thi = min(tileOf(hi), tiles - 1);
+                        float selfGap = sa * (1.0 - bBound.z) / bBound.y;
+                        for (int ty = tlo.y; ty <= thi.y; ty++) {
+                            for (int tx = tlo.x; tx <= thi.x; tx++) {
+                                ivec2 t = ivec2(tx, ty);
+                                if (texelFetch(tileMinDepth, t, 0).r > dhi) continue;
+                                vec4 pl = texelFetch(tilePlane, t, 0);
+                                float off = offPlane(t);
+                                float ep = pl.w + 0.5 * (abs(pl.y) + abs(pl.z));
+                                // The same plane cannot occlude itself.
+                                if (off <= tol && selfGap > ep + off) continue;
+                                atomicOr(bFail, 1u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+    bool blockPlane = bFail == 0u;
+
+    // ---- per pixel
+    if (!onScreen) return;
     vec4 ov = texelFetch(overlay, px, 0);
     int cls = overlayClass(ov);
     if (cls > 160) {
@@ -199,46 +380,22 @@ void main() {
     // factor that does not depend on it. Both are reapplied over the world as it is now.
     bool inverted = cls > 32 && cls < 96;
     vec3 m = (cls >= 96) ? ov.rgb : vec3(1.0);
-
-    vec2 x = vec2(px) + 0.5;
-    vec3 g = vec3(dot(pc.ainv0.xyz, vec3(toNdc(x), 1.0)),
-                  dot(pc.ainv1.xyz, vec3(toNdc(x), 1.0)),
-                  dot(pc.ainv2.xyz, vec3(toNdc(x), 1.0)));
-    if (abs(g.z) < 1.0e-9) {
+    if (!lineOk) {
         store(px, texelFetch(hudColor, px, 0));
         return;
     }
-    vec2 xr = g.xy / g.z;
-    vec2 k = pc.c.z * xr - pc.c.xy;
-    vec2 p0 = toPixel(xr);
-    vec2 kp = vec2(k.x * 0.5 * float(pc.size.x), -k.y * 0.5 * float(pc.size.y));   // pixels per unit of depth
-    float kpx = length(kp);
 
     float d = 1.0;
-    if (kpx >= CONVERGED_PX) {
+    if (blockPlane) {
+        // The block's plane: its homography, no search, certified for the whole block.
+        d = clamp((bPlane.x + dot(bPlane.yz, p0 - bCentre)) / (1.0 - dot(bPlane.yz, kp)), 0.0, 1.0);
+    } else if (kpx >= CONVERGED_PX) {
         bool found = false;
         float far = -1.0, err;
 
-        // Regime 0/1: the plane of the tile the source point falls in. Start from the tile under the
-        // pixel itself and follow the source point, at most three tiles.
-        ivec2 tiles = textureSize(tilePlane, 0);
-        ivec2 t = tileOf(x);
-        float bound = 1.0e30, dp = 1.0, slope = 0.0;
-        for (int i = 0; i < 3 && tileInside(t, tiles); i++) {
-            vec4 pl = texelFetch(tilePlane, t, 0);
-            float s = dot(pl.yz, kp), den = 1.0 - s;
-            if (abs(den) < 0.1) break;                  // nearly tangent: no closed form
-            vec2 c = vec2(t * TILE) + 0.5 * float(TILE);
-            float r = (pl.x + dot(pl.yz, p0 - c)) / den;
-            ivec2 nt = tileOf(p0 + clamp(r, 0.0, 1.0) * kp);
-            if (nt == t && r >= 0.0 && r <= 1.0) {
-                bound = pl.w * kpx / abs(den);
-                dp = r;
-                slope = s;
-                break;
-            }
-            t = nt;
-        }
+        ivec2 t;
+        float dp, slope;
+        float bound = planarRoot(x, p0, kp, kpx, t, dp, slope);
         if (bound < CONVERGED_PX) {
             d = dp;
             found = true;
@@ -278,6 +435,7 @@ void main() {
     vec4 color = sourceColor(p0 + d * kp);
     color.rgb *= m;
     if (inverted) color.rgb = 1.0 - color.rgb;
-    if ((pc.flags & 1) != 0) color.rgb = mix(color.rgb, vec3(0.0, 0.0, 1.0), 0.35);
+    // Debug tint: blue, cyan where the block's plane was used.
+    if ((pc.flags & 1) != 0) color.rgb = mix(color.rgb, blockPlane ? vec3(0.0, 0.8, 1.0) : vec3(0.0, 0.0, 1.0), 0.35);
     store(px, color);
 }
