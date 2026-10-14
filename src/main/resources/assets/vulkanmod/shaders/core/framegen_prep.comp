@@ -1,17 +1,17 @@
 #version 450
 
-// MGL-EPT preparation (Theorem 2.1, MGL.md): once per real frame, one workgroup per 8x8 block.
+// MGL-EPT, phase 1 (t_C): 5 point stencil per 8x8 block of the real frame's depth (Algorithm 1).
 //
-// Five depth samples per block: the corners (0,0), (7,0), (0,7), (7,7) and the centre sample (3,3). The
-// normalized depth of a 3D plane is affine in screen space, so on a plane the diagonal torsion
-// |(d00 + d77) − (d07 + d70)| and the centre residual vanish; then the plane is given in closed form by the
-// corners and [mT, MT] by the samples. The same five samples decide whether the block holds interface
-// (F differs from A, the world before the hand); only those blocks classify their 64 pixels into the
-// overlay image (classes as before: 64 inverted, 128 multiplicative, 255 screen attached).
+// Samples: the corners (0,0), (7,0), (0,7), (7,7) and (3,3). Plane gradients in NDC from the corners (7 px
+// apart, averaged), diagonal torsion |(d00 + d77) − (d07 + d70)| and the residual of the (3,3) sample against
+// the plane. Edge block (torsion > 0.004 or residual > 0.003): slopes set to 0 and its reference depth is
+// the (3,3) sample; planar block: the mean of the corners. d_base = d_C − gx·cx − gy·cy with (cx, cy) the
+// block centre in NDC.
 //
-// Outputs per block:
-//   blockPlane = (depth at the block centre, gx, gy per pixel, 1 if planar)
-//   blockBound = (mT, MT, 1 if interface, torsion)
+// Interface: the same 5 samples compare F with A (the world before the hand); flagged blocks classify their
+// 64 pixels into the overlay image (64 inverted, 128 multiplicative with rgb = factor, 255 copied).
+//
+// Outputs per block:  blockPlane = (d_base, gx, gy, is_edge)   blockBound = (mT, MT, interface, d_C)
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -27,11 +27,15 @@ layout(push_constant) uniform PushConstants {
     int flags;          // 1 = A is a bitwise copy of a BGRA swapchain (read swizzled)
 } pc;
 
-const float TORSION_TOL = 2.0e-6;
-const float CENTRE_TOL = 2.0e-6;
+const float TAU_TORSION = 0.004;   // tau_1
+const float TAU_CENTRE = 0.003;    // tau_2
 
 shared float sd[5];
 shared uint sUi;
+
+vec2 toNdc(vec2 p) {
+    return vec2(2.0 * p.x / float(pc.size.x) - 1.0, 1.0 - 2.0 * p.y / float(pc.size.y));
+}
 
 bool differs(ivec2 p) {
     vec4 fin = texelFetch(finalColor, p, 0);
@@ -45,7 +49,7 @@ void main() {
     uint li = gl_LocalInvocationIndex;
     ivec2 block = ivec2(gl_WorkGroupID.xy);
     ivec2 p = block * 8 + lid;
-    ivec2 pc0 = clamp(p, ivec2(0), pc.size - 1);
+    ivec2 pcl = clamp(p, ivec2(0), pc.size - 1);
 
     int sid = -1;
     if (lid == ivec2(0, 0)) sid = 0;
@@ -56,23 +60,35 @@ void main() {
     if (li == 0u) sUi = 0u;
     barrier();
     if (sid >= 0) {
-        sd[sid] = texelFetch(worldDepth, pc0, 0).r;
-        if (differs(pc0)) atomicOr(sUi, 1u);
+        sd[sid] = texelFetch(worldDepth, pcl, 0).r;
+        if (differs(pcl)) atomicOr(sUi, 1u);
     }
     barrier();
 
     if (li == 0u) {
-        float d00 = sd[0], d70 = sd[1], d07 = sd[2], d77 = sd[3], dc = sd[4];
-        float torsion = abs((d00 + d77) - (d07 + d70));
-        float gx = ((d70 - d00) + (d77 - d07)) / 14.0;
-        float gy = ((d07 - d00) + (d77 - d70)) / 14.0;
-        float centre = 0.25 * (d00 + d70 + d07 + d77);          // the plane at the block centre (4, 4)
-        float rc = abs(dc - (centre - 0.5 * (gx + gy)));         // the sample (3, 3) is half a pixel off
-        bool planar = torsion <= TORSION_TOL && rc <= CENTRE_TOL;
-        float mT = min(min(min(d00, d70), min(d07, d77)), dc);
-        float MT = max(max(max(d00, d70), max(d07, d77)), dc);
-        imageStore(blockPlane, block, vec4(centre, gx, gy, planar ? 1.0 : 0.0));
-        imageStore(blockBound, block, vec4(mT, MT, sUi != 0u ? 1.0 : 0.0, torsion));
+        // Names by (x, y) of the sample: d00 (0,0), dX (7,0), dY (0,7), dXY (7,7), dC (3,3).
+        float d00 = sd[0], dX = sd[1], dY = sd[2], dXY = sd[3], dC = sd[4];
+        float stepX = 2.0 / float(pc.size.x);           // NDC per pixel to the right
+        float stepY = -2.0 / float(pc.size.y);          // NDC per pixel downward
+        float gx = 0.5 * ((dX - d00) + (dXY - dY)) / (7.0 * stepX);
+        float gy = 0.5 * ((dY - d00) + (dXY - dX)) / (7.0 * stepY);
+        float torsion = abs((d00 + dXY) - (dX + dY));
+        float mean = 0.25 * (d00 + dX + dY + dXY);
+        // The corners' mean is the plane at the block centre (4, 4); the (3,3) sample is half a pixel up-left.
+        float pred = mean - 0.5 * stepX * gx - 0.5 * stepY * gy;
+        float centreRes = abs(dC - pred);
+        bool edge = torsion > TAU_TORSION || centreRes > TAU_CENTRE;
+        if (edge) {
+            gx = 0.0;
+            gy = 0.0;
+        }
+        float dCx = edge ? dC : mean;
+        vec2 c = toNdc(vec2(block * 8) + 4.0);
+        float dBase = dCx - gx * c.x - gy * c.y;
+        float mT = min(min(min(d00, dX), min(dY, dXY)), dC);
+        float MT = max(max(max(d00, dX), max(dY, dXY)), dC);
+        imageStore(blockPlane, block, vec4(dBase, gx, gy, edge ? 1.0 : 0.0));
+        imageStore(blockBound, block, vec4(mT, MT, sUi != 0u ? 1.0 : 0.0, dCx));
     }
 
     // Interface blocks only: classify the 64 pixels for the generated frames.

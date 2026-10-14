@@ -1,23 +1,19 @@
 #version 450
 
-// MGL-EPT dual block transport (Theorem 2.2, MGL.md), per generated frame: every 8x8 block T of the real
-// frame is projected forward to the generated frame, y_α(T, d) = dehom(M·(c_T, d, 1)) for d ∈ {mT, MT},
-// and its minimum depth is deposited in the 3x3 neighbourhood of destination blocks it lands in.
-// pass 0: arrMin(Tdst) = min mT (depth bits, positive floats keep their order as uints)
-// pass 1: arrId(Tdst)  = the smallest source block index whose mT equals arrMin(Tdst): the winner
-// O(N_px / 64), the same work whatever the camera motion.
+// MGL-EPT, phase 2B: forward block transport (Algorithm 3). Every 8x8 block of the real frame is projected
+// to the generated frame from its centre, once with mT and once with MT, y = dehom(M·(c, d, 1)) with
+// w ≥ 1e-6; the destination block (clipped to the grid) receives atomicMin(d_min_arr, mT). The arrival image
+// starts at the sentinel 1.0 (cleared before this pass). O(N_px / 64), independent of the camera motion.
 
 layout(local_size_x = 64) in;
 
 layout(binding = 0, rgba32f) uniform readonly image2D blockBound;
 layout(binding = 1, r32ui) uniform uimage2D arrMin;
-layout(binding = 2, r32ui) uniform uimage2D arrId;
 
 layout(push_constant) uniform PushConstants {
     mat4 forward;       // source clip (ndc.xy, depth, 1) -> generated clip
     ivec2 size;
     ivec2 tiles;
-    int pass;
 } pc;
 
 void main() {
@@ -25,23 +21,15 @@ void main() {
     if (idx >= pc.tiles.x * pc.tiles.y) return;
     ivec2 t = ivec2(idx % pc.tiles.x, idx / pc.tiles.x);
     vec4 bb = imageLoad(blockBound, t);
-    uint bits = floatBitsToUint(bb.x);
-    vec2 c = vec2(t * 8) + 4.0;
-    vec2 n = vec2(2.0 * c.x / float(pc.size.x) - 1.0, 1.0 - 2.0 * c.y / float(pc.size.y));
+    uint bits = floatBitsToUint(bb.x);          // positive floats keep their order as uints
+    vec2 cp = vec2(t * 8) + 4.0;
+    vec2 n = vec2(2.0 * cp.x / float(pc.size.x) - 1.0, 1.0 - 2.0 * cp.y / float(pc.size.y));
     for (int k = 0; k < 2; k++) {
         float d = k == 0 ? bb.x : bb.y;
         vec4 h = pc.forward * vec4(n, d, 1.0);
-        if (h.w <= 1.0e-9) continue;
-        vec2 ndc = h.xy / h.w;
-        vec2 y = vec2((ndc.x + 1.0) * 0.5 * float(pc.size.x), (1.0 - ndc.y) * 0.5 * float(pc.size.y));
-        ivec2 dst = ivec2(floor(y / 8.0));
-        for (int oy = -1; oy <= 1; oy++) {
-            for (int ox = -1; ox <= 1; ox++) {
-                ivec2 q = dst + ivec2(ox, oy);
-                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.tiles))) continue;
-                if (pc.pass == 0) imageAtomicMin(arrMin, q, bits);
-                else if (imageLoad(arrMin, q).r == bits) imageAtomicMin(arrId, q, uint(idx));
-            }
-        }
+        vec2 y = h.xy / max(h.w, 1.0e-6);
+        vec2 py = vec2((y.x + 1.0) * 0.5 * float(pc.size.x), (1.0 - y.y) * 0.5 * float(pc.size.y));
+        ivec2 dst = clamp(ivec2(floor(py / 8.0)), ivec2(0), pc.tiles - 1);
+        imageAtomicMin(arrMin, dst, bits);
     }
 }

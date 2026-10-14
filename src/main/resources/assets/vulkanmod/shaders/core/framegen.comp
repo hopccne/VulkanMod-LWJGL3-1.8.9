@@ -1,38 +1,35 @@
 #version 450
 
-// Frame generation, MGL-EPT (Epipolar Pencil Transport, MGL.md): the last real frame reprojected to a
-// camera between it and the next one. One workgroup per 8x8 block of output pixels.
+// Frame generation, MGL-EPT (Algorithm 3, phases 2A, 3 and 4): the last real frame reprojected to a camera
+// between it and the next one. One workgroup per 8x8 destination block; NDC throughout (y up).
 //
-// Geometry. An output pixel y is reached from the source position n(d) = x' + d·k, x' = dehom(A^-1·[y,1]),
-// k = c_w·x' − c_xy, c = A^-1·b: in source pixels p(d) = p0 + d·kp, and the root of D(p(d)) = d.
+// 2A  At the block centre: x' = dehom(A^-1·[c,1]), k = c_w·x' − c_xy, κ = ‖k ⊙ (W/2, H/2)‖, and the
+//     derivatives of x' per pixel to the right (u) and downward (v).
+// 3   d_min_3x3 = min of the arrival bounds over the 3x3 destination blocks. Seed: d_min_3x3 when < 0.999,
+//     else the block's own d_C. Winner in two steps: tile of x' + d_seed·k, its planar root (σ clipped to
+//     ±0.88), tile of that root. Root d* and origin n_c at the centre, Jacobian (j_x, j_y) from
+//     ∇d* = (1 + c_w d*)/(1 − σ)·(∇x')ᵀg and J = (1 + c_w d*)∇x' + k(∇d*)ᵀ. Collective block when
+//     κ < 0.05, or when neither the winner nor the tiles of n_c ∓ 3.5(j_x + j_y) are edge blocks, nothing
+//     nearer arrives (d_min_3x3 ≥ d* − δ_tol, δ_tol = 4(|∂d/∂u| + |∂d/∂v|) + 0.012) and ‖n_c‖∞ ≤ 0.99:
+//     every pixel n = n_c + u·j_x + v·j_y.
+// 4   Otherwise 4x4 quads: representatives at u, v ∈ {−3, −1, 1, 3} (x' linearised from the centre) solve
+//     the bimodal 1D root (1 to 3 bilinear depth reads, at most one secant step) from m_src_dst. A quad
+//     whose jump to its 4 orthogonal neighbours (edge replicated) times κ is ≤ 0.35 px gives its pixels by
+//     central differences; the others solve each pixel with the same bimodal routine.
 //
-// Theorem 2.3 (block Jacobian). framegen_forward.comp left in each output block the winning source block
-// (the nearest arriving) and the arrival bound d_arr. When the winner is planar (framegen_prep.comp) and
-// nothing nearer arrives (d_arr ≥ d*(y0) − δ), the root is solved once at the block centre y0,
-//     d*0 = (d0 + g·(p0 − c)) / (1 − σ0),    σ0 = g·kp,
-// with its exact derivatives ∇d* = (g·∇p0 + d*0·g·∇kp) / (1 − σ0) and ∇n* = ∇p0 + d*0·∇kp + kp·∇d*ᵀ,
-// and every pixel of the block takes n* = n*0 + u·jx + v·jy (2 FMA, no depth read).
-//
-// Section 2.4 (hierarchical coalescence) in the other blocks: one representative per 2x2 quad solves the
-// root from the arriving front seed d_arr (one read, a secant step when it lands on the background); a quad
-// whose depth stays within 0.35 px of its neighbours takes its 4 pixels by bilinear expansion of the
-// representatives; the quads on the silhouette solve their pixels one by one (front to back seeds).
-//
-// Screen layers: blocks flagged as interface by the preparation read the overlay image (classes: 64
-// inverted, 128 multiplicative with rgb = factor, 255 copied); the others never read it.
-// Flag 4 swaps red and blue on output and flag 8 encodes sRGB; flag 1 tints (cyan collective, green
-// coalesced, blue exact, red copied).
+// Screen layers: blocks flagged as interface by the preparation read the overlay image (64 inverted, 128
+// multiplicative with rgb = factor, 255 copied). Flag 4 swaps red and blue on output, 8 encodes sRGB,
+// 1 tints (cyan collective, green quad interpolated, blue per pixel, red copied).
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D worldColor;   // A: the world before the hand
 layout(binding = 1) uniform sampler2D worldDepth;   // A depth (Vulkan convention, 0..1)
-layout(binding = 2) uniform sampler2D hudColor;     // the colour source for the world (= A)
+layout(binding = 2) uniform sampler2D hudColor;     // the colour source B_k (= A)
 layout(binding = 3) uniform sampler2D overlay;      // interface blocks only
-layout(binding = 6) uniform sampler2D blockPlane;   // per 8x8 block: (depth at centre, gx, gy, planar)
-layout(binding = 7) uniform sampler2D blockBound;   // per 8x8 block: (mT, MT, interface, torsion)
+layout(binding = 6) uniform sampler2D blockPlane;   // (d_base, gx, gy, is_edge)
+layout(binding = 7) uniform sampler2D blockBound;   // (mT, MT, interface, d_C)
 layout(binding = 8, r32ui) uniform readonly uimage2D arrMin;
-layout(binding = 9, r32ui) uniform readonly uimage2D arrId;
 #ifdef DIRECT_OUT
 layout(binding = 5) uniform writeonly image2D outImage;          // the swapchain image itself
 #else
@@ -45,18 +42,15 @@ layout(push_constant) uniform PushConstants {
     vec4 ainv2;
     vec4 c;            // A^-1·b: (c_x, c_y, c_w)
     ivec2 size;
-    int flags;         // 1 = tint (debug), 2 = shader pack, 4 = swap red/blue on output, 8 = sRGB output
-    int iterations;
+    int flags;
+    int iterations;    // unused (the bimodal routine has a fixed sequence)
 } pc;
 
-const float CONVERGED_PX = 0.05;
-const float ACCEPT_PX = 0.5;
-const float SMOOTH_PX = 0.35;     // quad coalescence threshold
-
-shared int bMode;                 // 0 collective (Jacobian), 1 quads
-shared vec2 bN0, bJx, bJy;
-shared float bArr;
-shared vec4 qRep[16];             // per quad: source point (xy), depth, κ (negative when not solved)
+shared bool bCollective;
+shared vec2 bXp, bDu, bDv;        // x' at the centre and its derivatives per pixel (u right, v down)
+shared vec2 bNc, bJx, bJy;
+shared float bMsrc;
+shared vec2 qD[16];               // per quad: depth, κ
 
 vec2 toNdc(vec2 p) {
     return vec2(2.0 * p.x / float(pc.size.x) - 1.0, 1.0 - 2.0 * p.y / float(pc.size.y));
@@ -66,98 +60,57 @@ vec2 toPixel(vec2 n) {
     return vec2((n.x + 1.0) * 0.5 * float(pc.size.x), (1.0 - n.y) * 0.5 * float(pc.size.y));
 }
 
-float depthAt(vec2 s) {
-    ivec2 i = clamp(ivec2(floor(s)), ivec2(0), pc.size - 1);
-    return texelFetch(worldDepth, i, 0).r;
+ivec2 idxTile(vec2 n, ivec2 tiles) {
+    return clamp(ivec2(floor(toPixel(n) / 8.0)), ivec2(0), tiles - 1);
 }
 
-int overlayClass(vec4 o) {
-    return int(o.a * 255.0 + 0.5);
+float kappaOf(vec2 k) {
+    return length(k * 0.5 * vec2(pc.size));
 }
 
-vec4 sourceColor(vec2 s) {
-    return texture(hudColor, s / vec2(pc.size));
+// Bilinear depth at an NDC point (texel centres, clamped to the image).
+float depthBilinear(vec2 n) {
+    vec2 q = clamp(toPixel(n) - 0.5, vec2(0.0), vec2(pc.size) - 1.000001);
+    ivec2 i0 = ivec2(floor(q));
+    ivec2 i1 = min(i0 + 1, pc.size - 1);
+    vec2 f = q - vec2(i0);
+    float a = texelFetch(worldDepth, i0, 0).r, b = texelFetch(worldDepth, ivec2(i1.x, i0.y), 0).r;
+    float c = texelFetch(worldDepth, ivec2(i0.x, i1.y), 0).r, d = texelFetch(worldDepth, i1, 0).r;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-vec4 encodeOut(vec4 c) {
+// Algorithm 2: front seed, self seed on the fixed point, one secant step; disocclusion keeps the far end.
+float bimodal(float dfg, vec2 xp, vec2 k, float kap) {
+    float d0 = dfg;
+    float phi0 = depthBilinear(xp + d0 * k);
+    if (abs(phi0 - d0) * kap < 0.05) return phi0;
+    float d1 = phi0;
+    float phi1 = depthBilinear(xp + d1 * k);
+    float f1 = phi1 - d1;
+    if (abs(f1) * kap < 0.05) return phi1;
+    float f0 = phi0 - d0;
+    float den = f1 - f0;
+    float dsec = abs(den) > 1.0e-9 ? clamp(d1 - f1 * (d1 - d0) / den, 0.0, 1.0) : clamp(d1 + 0.5 * f1, 0.0, 1.0);
+    float phi2 = depthBilinear(xp + dsec * k);
+    if (abs(phi2 - dsec) * kap < 0.5) return dsec;
+    return max(d1, phi2);
+}
+
+vec4 encodeOut(vec4 col) {
     if ((pc.flags & 8) != 0) {
-        vec3 lo = c.rgb * 12.92, hi = 1.055 * pow(c.rgb, vec3(1.0 / 2.4)) - 0.055;
-        c.rgb = mix(hi, lo, vec3(lessThanEqual(c.rgb, vec3(0.0031308))));
+        vec3 lo = col.rgb * 12.92, hi = 1.055 * pow(col.rgb, vec3(1.0 / 2.4)) - 0.055;
+        col.rgb = mix(hi, lo, vec3(lessThanEqual(col.rgb, vec3(0.0031308))));
     }
-    return (pc.flags & 4) != 0 ? c.bgra : c;
+    return (pc.flags & 4) != 0 ? col.bgra : col;
 }
 
-void store(ivec2 px, vec4 c) {
-    imageStore(outImage, px, encodeOut(c));
+void store(ivec2 px, vec4 col) {
+    imageStore(outImage, px, encodeOut(col));
 }
 
-// The line of output point y: p0, kp (source pixels per unit of depth). False when degenerate.
-bool lineAt(vec2 y, out vec2 p0, out vec2 kp) {
-    vec3 n = vec3(toNdc(y), 1.0);
-    vec3 g = vec3(dot(pc.ainv0.xyz, n), dot(pc.ainv1.xyz, n), dot(pc.ainv2.xyz, n));
-    if (abs(g.z) < 1.0e-9) {
-        p0 = y;
-        kp = vec2(0.0);
-        return false;
-    }
-    vec2 xr = g.xy / g.z;
-    vec2 k = pc.c.z * xr - pc.c.xy;
-    p0 = toPixel(xr);
-    kp = vec2(k.x * 0.5 * float(pc.size.x), -k.y * 0.5 * float(pc.size.y));
-    return true;
-}
-
-// Derivatives of p0 and kp along output pixel axis e (exact, from the homography A^-1).
-void lineGrad(vec2 y, vec2 e, out vec2 dp0, out vec2 dkp) {
-    vec3 n = vec3(toNdc(y), 1.0);
-    vec3 dn = vec3(2.0 * e.x / float(pc.size.x), -2.0 * e.y / float(pc.size.y), 0.0);
-    vec3 g = vec3(dot(pc.ainv0.xyz, n), dot(pc.ainv1.xyz, n), dot(pc.ainv2.xyz, n));
-    vec3 dg = vec3(dot(pc.ainv0.xyz, dn), dot(pc.ainv1.xyz, dn), dot(pc.ainv2.xyz, dn));
-    vec2 xr = g.xy / g.z;
-    vec2 dxr = (dg.xy - xr * dg.z) / g.z;
-    dp0 = vec2(dxr.x * 0.5 * float(pc.size.x), -dxr.y * 0.5 * float(pc.size.y));
-    dkp = pc.c.z * dp0;
-}
-
-// Secant steps (also across a sign change), half fixed-point steps (Krasnoselskii–Mann) otherwise.
-float solve(vec2 p0, vec2 kp, float kpx, float da, float fa, float db, int its, out float err, inout float far) {
-    far = max(far, da + fa);
-    float fb = depthAt(p0 + db * kp) - db;
-    far = max(far, db + fb);
-    for (int it = 0; it < its && abs(fb) * kpx > CONVERGED_PX; it++) {
-        float den = fb - fa;
-        bool sec = (abs(fb) < abs(fa) || fa * fb < 0.0) && abs(den) > 1.0e-12;
-        float dn = sec ? db - fb * (db - da) / den : db + 0.5 * fb;
-        da = db; fa = fb;
-        db = clamp(dn, 0.0, 1.0);
-        fb = depthAt(p0 + db * kp) - db;
-        far = max(far, db + fb);
-    }
-    err = abs(fb) * kpx;
-    return db;
-}
-
-float solveFrom(vec2 p0, vec2 kp, float kpx, float d0, int its, out float err, inout float far) {
-    float f0 = depthAt(p0 + d0 * kp) - d0;
-    return solve(p0, kp, kpx, d0, f0, clamp(d0 + f0, 0.0, 1.0), its, err, far);
-}
-
-// The exact root of one pixel: front to back seeds (arrival bound, the surface over the pixel, the far end);
-// the nearest converged root is the visible one (the generated depth grows with d on the pixel's ray).
-float exactRoot(vec2 x, vec2 p0, vec2 kp, float kpx, float arr) {
-    if (kpx < CONVERGED_PX) return 1.0;
-    float far = -1.0, err, best = 2.0;
-    if (arr < 1.0) {
-        float d = solveFrom(p0, kp, kpx, arr, pc.iterations, err, far);
-        if (err < ACCEPT_PX) best = min(best, d);
-    }
-    float d1 = solveFrom(p0, kp, kpx, depthAt(x), pc.iterations, err, far);
-    if (err < ACCEPT_PX) best = min(best, d1);
-    if (best > 1.0) {
-        float d2 = solveFrom(p0, kp, kpx, 1.0, pc.iterations, err, far);
-        if (err < ACCEPT_PX) best = d2;
-    }
-    return best <= 1.0 ? best : clamp(far, 0.0, 1.0);   // no root: the background end of the line
+vec4 colorAt(vec2 n) {
+    // (n + 1)/2 in texture coordinates is the bilinear sample at texel (n + 1)/2·W − 0.5.
+    return texture(hudColor, toPixel(n) / vec2(pc.size));
 }
 
 void main() {
@@ -166,78 +119,73 @@ void main() {
     uint li = gl_LocalInvocationIndex;
     ivec2 block = ivec2(gl_WorkGroupID.xy);
     ivec2 tiles = textureSize(blockPlane, 0);
-    vec2 y0 = vec2(block * 8) + 4.0;
 
-    // ---- the block: winner, arrival bound, Jacobian
+    // ---- phases 2A and 3 (one invocation per block)
     if (li == 0u) {
-        uint bits = imageLoad(arrMin, block).r;
-        uint id = imageLoad(arrId, block).r;
-        bArr = bits == 0xFFFFFFFFu ? 1.0 : uintBitsToFloat(bits);
-        int mode = 1;
-        vec2 p0, kp;
-        if (id != 0xFFFFFFFFu && lineAt(y0, p0, kp)) {
-            ivec2 t = ivec2(int(id) % tiles.x, int(id) / tiles.x);
-            vec4 pl = texelFetch(blockPlane, t, 0);
-            float kpx = length(kp);
-            if (pl.w > 0.5) {
-                vec2 ct = vec2(t * 8) + 4.0;
-                float den = 1.0 - dot(pl.yz, kp);
-                if (den > 0.1) {
-                    float ds = (pl.x + dot(pl.yz, p0 - ct)) / den;
-                    // No nearer occluder arrives: the bound may only be lower by the plane's own slope.
-                    float tol = (abs(pl.y) + abs(pl.z)) * 16.0 + ACCEPT_PX / max(kpx, 1.0e-6);
-                    if (ds >= 0.0 && ds <= 1.0 && bArr >= ds - tol) {
-                        vec2 dp0x, dkpx, dp0y, dkpy;
-                        lineGrad(y0, vec2(1.0, 0.0), dp0x, dkpx);
-                        lineGrad(y0, vec2(0.0, 1.0), dp0y, dkpy);
-                        float ddx = (dot(pl.yz, dp0x) + ds * dot(pl.yz, dkpx)) / den;
-                        float ddy = (dot(pl.yz, dp0y) + ds * dot(pl.yz, dkpy)) / den;
-                        bN0 = p0 + ds * kp;
-                        bJx = dp0x + ds * dkpx + kp * ddx;
-                        bJy = dp0y + ds * dkpy + kp * ddy;
-                        mode = 0;
-                    }
-                }
+        vec2 cn = toNdc(vec2(block * 8) + 4.0);
+        float invGw = 1.0 / (pc.ainv2.x * cn.x + pc.ainv2.y * cn.y + pc.ainv2.z);
+        vec2 xp = vec2(pc.ainv0.x * cn.x + pc.ainv0.y * cn.y + pc.ainv0.z,
+                       pc.ainv1.x * cn.x + pc.ainv1.y * cn.y + pc.ainv1.z) * invGw;
+        vec2 k = pc.c.z * xp - pc.c.xy;
+        float kap = kappaOf(k);
+        float su = 2.0 / float(pc.size.x), sv = -2.0 / float(pc.size.y);
+        vec2 du = (vec2(pc.ainv0.x, pc.ainv1.x) - xp * pc.ainv2.x) * invGw * su;
+        vec2 dv = (vec2(pc.ainv0.y, pc.ainv1.y) - xp * pc.ainv2.y) * invGw * sv;
+        bXp = xp;
+        bDu = du;
+        bDv = dv;
+
+        float m3 = 1.0;
+        for (int oy = -1; oy <= 1; oy++) {
+            for (int ox = -1; ox <= 1; ox++) {
+                ivec2 q = clamp(block + ivec2(ox, oy), ivec2(0), tiles - 1);
+                m3 = min(m3, uintBitsToFloat(imageLoad(arrMin, q).r));
             }
-        } else if (id == 0xFFFFFFFFu && lineAt(y0, p0, kp) && length(kp) < CONVERGED_PX) {
-            // Nothing arrives and no parallax: the homography (the far end).
-            vec2 dp0x, dkpx, dp0y, dkpy;
-            lineGrad(y0, vec2(1.0, 0.0), dp0x, dkpx);
-            lineGrad(y0, vec2(0.0, 1.0), dp0y, dkpy);
-            bN0 = p0 + kp;
-            bJx = dp0x + dkpx;
-            bJy = dp0y + dkpy;
-            mode = 0;
         }
-        bMode = mode;
+        float seed = m3 < 0.999 ? m3 : texelFetch(blockBound, block, 0).w;
+
+        ivec2 st0 = idxTile(xp + seed * k, tiles);
+        vec4 p0 = texelFetch(blockPlane, st0, 0);
+        float sig0 = clamp(p0.y * k.x + p0.z * k.y, -0.88, 0.88);
+        float dt1 = clamp((p0.x + p0.y * xp.x + p0.z * xp.y) / (1.0 - sig0), 0.0, 1.0);
+        ivec2 st = idxTile(xp + dt1 * k, tiles);
+        vec4 pl = texelFetch(blockPlane, st, 0);
+        bMsrc = min(texelFetch(blockBound, st, 0).x, m3);
+
+        float sig = clamp(pl.y * k.x + pl.z * k.y, -0.88, 0.88);
+        float invOms = 1.0 / (1.0 - sig);
+        float ds = clamp((pl.x + pl.y * xp.x + pl.z * xp.y) * invOms, 0.0, 1.0);
+        vec2 nc = xp + ds * k;
+        float opc = 1.0 + pc.c.z * ds;
+        float fac = opc * invOms;
+        float ddu = (pl.y * du.x + pl.z * du.y) * fac;
+        float ddv = (pl.y * dv.x + pl.z * dv.y) * fac;
+        vec2 jx = opc * du + k * ddu;
+        vec2 jy = opc * dv + k * ddv;
+        bNc = nc;
+        bJx = jx;
+        bJy = jy;
+
+        ivec2 c1 = idxTile(nc - 3.5 * (jx + jy), tiles);
+        ivec2 c2 = idxTile(nc + 3.5 * (jx + jy), tiles);
+        bool touches = pl.w > 0.5 || texelFetch(blockPlane, c1, 0).w > 0.5 || texelFetch(blockPlane, c2, 0).w > 0.5;
+        float tol = 4.0 * (abs(ddu) + abs(ddv)) + 0.012;
+        bool closer = m3 < ds - tol;
+        bool inFrustum = abs(nc.x) <= 0.99 && abs(nc.y) <= 0.99;
+        bCollective = kap < 0.05 || (!touches && !closer && inFrustum);
     }
     barrier();
-    int mode = bMode;
+    bool collective = bCollective;
 
-    // ---- silhouette blocks: one representative per 2x2 quad
-    if (mode == 1) {
+    // ---- phase 4: quad representatives
+    if (!collective) {
         if ((lid.x & 1) == 0 && (lid.y & 1) == 0) {
-            vec2 yq = vec2(block * 8 + lid) + 1.0;
-            vec2 p0, kp;
-            vec4 rep = vec4(0.0, 0.0, 0.0, -1.0);
-            if (lineAt(yq, p0, kp)) {
-                float kpx = length(kp);
-                float d = 1.0;
-                bool ok = true;
-                if (kpx >= CONVERGED_PX) {
-                    float seed = bArr < 1.0 ? bArr : depthAt(yq);
-                    float far = -1.0, err;
-                    float f0 = depthAt(p0 + seed * kp) - seed;
-                    if (abs(f0) * kpx < ACCEPT_PX) {
-                        d = seed;
-                    } else {
-                        d = solve(p0, kp, kpx, seed, f0, clamp(seed + f0, 0.0, 1.0), 1, err, far);
-                        ok = err < ACCEPT_PX;
-                    }
-                }
-                if (ok) rep = vec4(p0 + d * kp, d, kpx);
-            }
-            qRep[(lid.y >> 1) * 4 + (lid.x >> 1)] = rep;
+            ivec2 q = lid >> 1;
+            vec2 off = vec2(2 * q) - 3.0;
+            vec2 xq = bXp + bDu * off.x + bDv * off.y;
+            vec2 kq = pc.c.z * xq - pc.c.xy;
+            float kap = kappaOf(kq);
+            qD[q.y * 4 + q.x] = vec2(bimodal(bMsrc, xq, kq, kap), kap);
         }
         barrier();
     }
@@ -245,12 +193,11 @@ void main() {
     if (any(greaterThanEqual(px, pc.size))) return;
 
     // ---- screen layers (interface blocks only)
-    bool ui = texelFetch(blockBound, block, 0).z > 0.5;
     bool inverted = false;
     vec3 m = vec3(1.0);
-    if (ui) {
+    if (texelFetch(blockBound, block, 0).z > 0.5) {
         vec4 ov = texelFetch(overlay, px, 0);
-        int cls = overlayClass(ov);
+        int cls = int(ov.a * 255.0 + 0.5);
         if (cls > 160) {
             vec4 fin = vec4(ov.rgb, 1.0);
             if ((pc.flags & 1) != 0) fin.rgb = mix(fin.rgb, vec3(1.0, 0.0, 0.0), 0.35);
@@ -261,45 +208,33 @@ void main() {
         if (cls >= 96) m = ov.rgb;
     }
 
-    vec2 x = vec2(px) + 0.5;
-    vec2 src;
+    vec2 uv = vec2(lid) - 3.5;
+    vec2 n;
     vec3 tint;
-    if (mode == 0) {
-        vec2 uv = x - y0;
-        src = bN0 + uv.x * bJx + uv.y * bJy;
+    if (collective) {
+        n = bNc + uv.x * bJx + uv.y * bJy;
         tint = vec3(0.0, 0.8, 1.0);
     } else {
-        // Bilinear expansion from the 4 nearest representatives, when they and their quads are smooth.
         ivec2 q = lid >> 1;
-        vec4 own = qRep[q.y * 4 + q.x];
-        vec2 f = (vec2(lid) + 0.5 - 1.0) / 2.0;          // in representative units
-        ivec2 i0 = clamp(ivec2(floor(f)), ivec2(0), ivec2(2));
-        vec2 w = f - vec2(i0);
-        vec4 r00 = qRep[i0.y * 4 + i0.x], r10 = qRep[i0.y * 4 + i0.x + 1];
-        vec4 r01 = qRep[(i0.y + 1) * 4 + i0.x], r11 = qRep[(i0.y + 1) * 4 + i0.x + 1];
-        bool even = own.w >= 0.0 && r00.w >= 0.0 && r10.w >= 0.0 && r01.w >= 0.0 && r11.w >= 0.0;
-        if (even) {
-            float kq = max(max(r00.w, r10.w), max(r01.w, r11.w));
-            float lo = min(min(r00.z, r10.z), min(r01.z, r11.z));
-            float hi = max(max(r00.z, r10.z), max(r01.z, r11.z));
-            even = (hi - lo) * kq <= SMOOTH_PX;
-        }
-        if (even) {
-            src = mix(mix(r00.xy, r10.xy, w.x), mix(r01.xy, r11.xy, w.x), w.y);
+        ivec2 sub = lid & 1;
+        vec2 own = qD[q.y * 4 + q.x];
+        float dL = qD[q.y * 4 + max(q.x - 1, 0)].x, dR = qD[q.y * 4 + min(q.x + 1, 3)].x;
+        float dU = qD[max(q.y - 1, 0) * 4 + q.x].x, dD = qD[min(q.y + 1, 3) * 4 + q.x].x;
+        float jump = own.y * max(max(abs(own.x - dL), abs(own.x - dR)), max(abs(own.x - dU), abs(own.x - dD)));
+        vec2 xpp = bXp + bDu * uv.x + bDv * uv.y;
+        vec2 kpp = pc.c.z * xpp - pc.c.xy;
+        float d;
+        if (jump <= 0.35) {
+            d = own.x + (-0.5 + float(sub.x)) * 0.25 * (dR - dL) + (-0.5 + float(sub.y)) * 0.25 * (dD - dU);
             tint = vec3(0.0, 1.0, 0.2);
         } else {
-            vec2 p0, kp;
-            if (!lineAt(x, p0, kp)) {
-                store(px, texelFetch(hudColor, px, 0));
-                return;
-            }
-            float d = exactRoot(x, p0, kp, length(kp), bArr);
-            src = p0 + d * kp;
+            d = bimodal(bMsrc, xpp, kpp, kappaOf(kpp));
             tint = vec3(0.0, 0.0, 1.0);
         }
+        n = xpp + d * kpp;
     }
 
-    vec4 color = sourceColor(src);
+    vec4 color = colorAt(n);
     color.rgb *= m;
     if (inverted) color.rgb = 1.0 - color.rgb;
     if ((pc.flags & 1) != 0) color.rgb = mix(color.rgb, tint, 0.35);
