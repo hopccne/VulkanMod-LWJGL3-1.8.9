@@ -1,0 +1,21 @@
+VulkanMod LWJGL3 (1.8.9)
+Copyright (c) 2026 Héctor Octavio Piccone Pacheco
+
+This project is licensed under the GNU Lesser General Public License,
+version 3 only (LGPL-3.0-only). See the LICENSE file for the LGPL-3.0 text,
+and the COPYING file for the GPL-3.0 text, which the LGPL incorporates by
+reference.
+
+Upstream attribution
+--------------------
+This project contains code derived from VulkanMod by xCollateral, which is
+licensed under LGPL-3.0-only. Original project: https://modrinth.com/mod/vulkanmod
+
+Modifications and the LWJGL3 / Vulkan port are copyright their respective
+authors as noted in the source history. Source files derived from upstream
+keep their license obligations under LGPL-3.0-only.
+
+Third-party code
+----------------
+Files under src/main/java/org/lwjgl retain the copyright and license notices
+they carry in their headers.

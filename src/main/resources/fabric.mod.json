@@ -11,7 +11,7 @@
   "contact": {
     "sources": "https://github.com/Zarzelcow/legacy-lwjgl3"
   },
-  "license": "BSD-Zero",
+  "license": "LGPL-3.0-only",
   "icon": "assets/legacy-lwjgl3/icon.png",
   "environment": "client",
   "entrypoints": {
